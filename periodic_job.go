@@ -71,6 +71,11 @@ type PeriodicJobOpts struct {
 // without regard for the state of the last scheduler. The RunOnStart option
 // can be used as a hedge to make sure that jobs with long run durations are
 // guaranteed to occasionally run.
+//
+// When durable periodic jobs are enabled, future run times for jobs with an ID
+// survive leader changes. A restored run time that is already due is skipped,
+// and the next run is recalculated from the current time. Missed runs are not
+// inserted retroactively.
 func NewPeriodicJob(scheduleFunc PeriodicSchedule, constructorFunc PeriodicJobConstructor, opts *PeriodicJobOpts) *PeriodicJob {
 	return &PeriodicJob{
 		constructorFunc: constructorFunc,

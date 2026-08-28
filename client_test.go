@@ -36,6 +36,7 @@ import (
 	"github.com/riverqueue/river/riverdriver"
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 	"github.com/riverqueue/river/rivershared/baseservice"
+	"github.com/riverqueue/river/rivershared/riverpilot"
 	"github.com/riverqueue/river/rivershared/riversharedmaintenance"
 	"github.com/riverqueue/river/rivershared/riversharedtest"
 	"github.com/riverqueue/river/rivershared/startstoptest"
@@ -5930,6 +5931,7 @@ func Test_Client_Maintenance(t *testing.T) {
 	ctx := context.Background()
 
 	type testBundle struct {
+		dbPool *pgxpool.Pool
 		exec   riverdriver.Executor
 		schema string
 	}
@@ -5948,6 +5950,7 @@ func Test_Client_Maintenance(t *testing.T) {
 		client.testSignals.Init(t)
 
 		return client, &testBundle{
+			dbPool: dbPool,
 			exec:   client.driver.GetExecutor(),
 			schema: schema,
 		}
@@ -6243,6 +6246,133 @@ func Test_Client_Maintenance(t *testing.T) {
 		// otherwise.)
 		require.False(t, svc.RemoveByID("old_periodic_job"))
 		require.True(t, svc.RemoveByID("new_periodic_job"))
+	})
+
+	t.Run("DurablePeriodicJobsOverdueTickSkippedAndFutureCursorRestored", func(t *testing.T) {
+		t.Parallel()
+
+		config := newTestConfig(t, "")
+		AddWorker(config.Workers, &periodicJobWorker{})
+		config.DurablePeriodicJobs.Enabled = true
+		config.DurablePeriodicJobs.StartStaggerThreshold = -1
+		config.PeriodicJobs = []*PeriodicJob{
+			NewPeriodicJob(PeriodicInterval(time.Hour), func() (JobArgs, *InsertOpts) {
+				return periodicJobArgs{}, nil
+			}, &PeriodicJobOpts{ID: "durable-due"}),
+		}
+
+		client, bundle := setup(t, config)
+		oldNextRunAt := time.Now().UTC().Truncate(time.Microsecond).Add(-time.Minute)
+		_, err := bundle.exec.PeriodicJobUpsertMany(ctx, &riverdriver.PeriodicJobUpsertManyParams{
+			Jobs: []*riverdriver.PeriodicJobUpsertParams{{
+				ID:        "durable-due",
+				NextRunAt: oldNextRunAt,
+				UpdatedAt: time.Now().UTC(),
+			}},
+			Schema: bundle.schema,
+		})
+		require.NoError(t, err)
+
+		startedAt := time.Now().UTC()
+		startAndWaitForQueueMaintainer(ctx, t, client)
+		enqueuer := maintenance.GetService[*maintenance.PeriodicJobEnqueuer](client.queueMaintainer)
+		enqueuer.TestSignals.PeriodicJobUpserted.WaitOrTimeout()
+		riversharedtest.RequireNoSignalWithin(t, enqueuer.TestSignals.InsertedJobs.WaitC(), 250*time.Millisecond)
+
+		jobs, err := bundle.exec.JobGetByKindMany(ctx, &riverdriver.JobGetByKindManyParams{
+			Kind:   []string{periodicJobArgs{}.Kind()},
+			Schema: bundle.schema,
+		})
+		require.NoError(t, err)
+		require.Empty(t, jobs)
+
+		periodicJobs, err := bundle.exec.PeriodicJobGetAll(ctx, &riverdriver.PeriodicJobGetAllParams{Schema: bundle.schema})
+		require.NoError(t, err)
+		require.Len(t, periodicJobs, 1)
+		expectedNextRunAt := periodicJobs[0].NextRunAt
+		require.Greater(t, expectedNextRunAt, oldNextRunAt)
+		require.WithinDuration(t, expectedNextRunAt, startedAt.Add(time.Hour), time.Second)
+
+		require.NoError(t, client.Stop(ctx))
+
+		restartedConfig := newTestConfig(t, bundle.schema)
+		AddWorker(restartedConfig.Workers, &periodicJobWorker{})
+		restartedConfig.DurablePeriodicJobs.Enabled = true
+		restartedConfig.DurablePeriodicJobs.StartStaggerThreshold = -1
+		restartedConfig.PeriodicJobs = []*PeriodicJob{
+			NewPeriodicJob(PeriodicInterval(24*time.Hour), func() (JobArgs, *InsertOpts) {
+				return periodicJobArgs{}, nil
+			}, &PeriodicJobOpts{ID: "durable-due"}),
+		}
+
+		restartedClient := newTestClient(t, bundle.dbPool, restartedConfig)
+		restartedClient.testSignals.Init(t)
+		startAndWaitForQueueMaintainer(ctx, t, restartedClient)
+		restartedEnqueuer := maintenance.GetService[*maintenance.PeriodicJobEnqueuer](restartedClient.queueMaintainer)
+		restartedEnqueuer.TestSignals.PeriodicJobUpserted.WaitOrTimeout()
+
+		periodicJobs, err = bundle.exec.PeriodicJobGetAll(ctx, &riverdriver.PeriodicJobGetAllParams{Schema: bundle.schema})
+		require.NoError(t, err)
+		require.Len(t, periodicJobs, 1)
+		require.Equal(t, expectedNextRunAt, periodicJobs[0].NextRunAt)
+
+		jobs, err = bundle.exec.JobGetByKindMany(ctx, &riverdriver.JobGetByKindManyParams{
+			Kind:   []string{periodicJobArgs{}.Kind()},
+			Schema: bundle.schema,
+		})
+		require.NoError(t, err)
+		require.Empty(t, jobs)
+	})
+
+	t.Run("DurablePeriodicJobsPersistAndRestoreCursor", func(t *testing.T) {
+		t.Parallel()
+
+		config := newTestConfig(t, "")
+		config.DurablePeriodicJobs.Enabled = true
+		config.DurablePeriodicJobs.StartStaggerThreshold = -1
+		config.PeriodicJobs = []*PeriodicJob{
+			NewPeriodicJob(cron.Every(time.Hour), func() (JobArgs, *InsertOpts) {
+				return periodicJobArgs{}, nil
+			}, &PeriodicJobOpts{ID: "durable-periodic"}),
+			NewPeriodicJob(cron.Every(time.Hour), func() (JobArgs, *InsertOpts) {
+				return periodicJobArgs{}, nil
+			}, nil),
+		}
+
+		client, bundle := setup(t, config)
+		startAndWaitForQueueMaintainer(ctx, t, client)
+
+		enqueuer := maintenance.GetService[*maintenance.PeriodicJobEnqueuer](client.queueMaintainer)
+		enqueuer.TestSignals.PeriodicJobUpserted.WaitOrTimeout()
+
+		periodicJobs, err := bundle.exec.PeriodicJobGetAll(ctx, &riverdriver.PeriodicJobGetAllParams{Schema: bundle.schema})
+		require.NoError(t, err)
+		require.Len(t, periodicJobs, 1)
+		require.Equal(t, "durable-periodic", periodicJobs[0].ID)
+		persistedNextRunAt := periodicJobs[0].NextRunAt
+
+		require.NoError(t, client.Stop(ctx))
+
+		restartedConfig := newTestConfig(t, bundle.schema)
+		restartedConfig.DurablePeriodicJobs.Enabled = true
+		restartedConfig.DurablePeriodicJobs.StartStaggerThreshold = -1
+		restartedConfig.PeriodicJobs = []*PeriodicJob{
+			NewPeriodicJob(cron.Every(24*time.Hour), func() (JobArgs, *InsertOpts) {
+				return periodicJobArgs{}, nil
+			}, &PeriodicJobOpts{ID: "durable-periodic"}),
+		}
+
+		restartedClient := newTestClient(t, bundle.dbPool, restartedConfig)
+		restartedClient.testSignals.Init(t)
+		startAndWaitForQueueMaintainer(ctx, t, restartedClient)
+
+		restartedEnqueuer := maintenance.GetService[*maintenance.PeriodicJobEnqueuer](restartedClient.queueMaintainer)
+		restartedEnqueuer.TestSignals.PeriodicJobUpserted.WaitOrTimeout()
+
+		periodicJobs, err = bundle.exec.PeriodicJobGetAll(ctx, &riverdriver.PeriodicJobGetAllParams{Schema: bundle.schema})
+		require.NoError(t, err)
+		require.Len(t, periodicJobs, 1)
+		require.Equal(t, persistedNextRunAt, periodicJobs[0].NextRunAt)
 	})
 
 	t.Run("QueueMaintainerStartRetriesAndResigns", func(t *testing.T) {
@@ -8345,6 +8475,20 @@ func Test_Client_Start_Error(t *testing.T) {
 func Test_Config_WithDefaults(t *testing.T) {
 	t.Parallel()
 
+	t.Run("DurablePeriodicJobs", func(t *testing.T) {
+		t.Parallel()
+
+		config := (&Config{}).WithDefaults()
+		now := time.Now()
+		nextRunAt := now.Add(-time.Hour)
+
+		require.False(t, config.DurablePeriodicJobs.Enabled)
+		require.Equal(t, nextRunAt, config.DurablePeriodicJobs.NextRunAtRatchetFunc(nextRunAt, now))
+		require.Equal(t, 24*time.Hour, config.DurablePeriodicJobs.StaleThreshold)
+		require.Equal(t, time.Minute, config.DurablePeriodicJobs.StartStaggerSpread)
+		require.Equal(t, 500, config.DurablePeriodicJobs.StartStaggerThreshold)
+	})
+
 	t.Run("ReindexerIndexNamesEmptyStaysNonNil", func(t *testing.T) {
 		t.Parallel()
 
@@ -8466,6 +8610,11 @@ func Test_NewClient_Defaults(t *testing.T) {
 
 	enqueuer := maintenance.GetService[*maintenance.PeriodicJobEnqueuer](client.queueMaintainer)
 	require.Zero(t, enqueuer.Config.AdvisoryLockPrefix)
+	require.False(t, enqueuer.Config.DurablePeriodicJobsEnabled)
+	require.IsType(t, &riverpilot.StandardPilot{}, enqueuer.Config.Pilot)
+	require.Equal(t, 24*time.Hour, enqueuer.Config.StaleThreshold)
+	require.Equal(t, time.Minute, enqueuer.Config.StartStaggerSpread)
+	require.Equal(t, 500, enqueuer.Config.StartStaggerThreshold)
 	require.False(t, enqueuer.StaggerStartupIsDisabled())
 
 	reindexer := maintenance.GetService[*maintenance.Reindexer](client.queueMaintainer)
@@ -8503,6 +8652,7 @@ func Test_NewClient_Overrides(t *testing.T) {
 	)
 
 	errorHandler := &testErrorHandler{}
+	durableNextRunAtRatchetFunc := func(nextRunAt, now time.Time) time.Time { return now }
 	jobStuckHandler := JobStuckHandler(func(ctx context.Context, params JobStuckHandlerParams) JobStuckHandlerResult {
 		return JobStuckHandlerResult{}
 	})
@@ -8532,27 +8682,34 @@ func Test_NewClient_Overrides(t *testing.T) {
 		CancelledJobRetentionPeriod: 1 * time.Hour,
 		CompletedJobRetentionPeriod: 2 * time.Hour,
 		DiscardedJobRetentionPeriod: 3 * time.Hour,
-		ErrorHandler:                errorHandler,
-		FetchCooldown:               123 * time.Millisecond,
-		FetchPollInterval:           124 * time.Millisecond,
-		Hooks:                       []rivertype.Hook{&noOpHook{}},
-		JobInsertMiddleware:         []rivertype.JobInsertMiddleware{&noOpInsertMiddleware{}},
-		JobStuckHandler:             jobStuckHandler,
-		JobStuckThreshold:           126 * time.Millisecond,
-		JobTimeout:                  125 * time.Millisecond,
-		Logger:                      logger,
-		MaxAttempts:                 5,
-		Queues:                      map[string]QueueConfig{QueueDefault: {MaxWorkers: 1}},
-		ReindexerIndexNames:         []string{"custom_index", "other_index"},
-		ReindexerSchedule:           &periodicIntervalSchedule{interval: time.Hour},
-		ReindexerTimeout:            125 * time.Millisecond,
-		RetryPolicy:                 retryPolicy,
-		Schema:                      schema,
-		SkipUnknownJobCheck:         true,
-		Test:                        TestConfig{Time: timeStub},
-		TestOnly:                    true, // disables staggered start in maintenance services
-		Workers:                     workers,
-		WorkerMiddleware:            []rivertype.WorkerMiddleware{&noOpWorkerMiddleware{}},
+		DurablePeriodicJobs: DurablePeriodicJobsConfig{
+			Enabled:               true,
+			NextRunAtRatchetFunc:  durableNextRunAtRatchetFunc,
+			StaleThreshold:        4 * time.Hour,
+			StartStaggerSpread:    5 * time.Minute,
+			StartStaggerThreshold: -1,
+		},
+		ErrorHandler:        errorHandler,
+		FetchCooldown:       123 * time.Millisecond,
+		FetchPollInterval:   124 * time.Millisecond,
+		Hooks:               []rivertype.Hook{&noOpHook{}},
+		JobInsertMiddleware: []rivertype.JobInsertMiddleware{&noOpInsertMiddleware{}},
+		JobStuckHandler:     jobStuckHandler,
+		JobStuckThreshold:   126 * time.Millisecond,
+		JobTimeout:          125 * time.Millisecond,
+		Logger:              logger,
+		MaxAttempts:         5,
+		Queues:              map[string]QueueConfig{QueueDefault: {MaxWorkers: 1}},
+		ReindexerIndexNames: []string{"custom_index", "other_index"},
+		ReindexerSchedule:   &periodicIntervalSchedule{interval: time.Hour},
+		ReindexerTimeout:    125 * time.Millisecond,
+		RetryPolicy:         retryPolicy,
+		Schema:              schema,
+		SkipUnknownJobCheck: true,
+		Test:                TestConfig{Time: timeStub},
+		TestOnly:            true, // disables staggered start in maintenance services
+		Workers:             workers,
+		WorkerMiddleware:    []rivertype.WorkerMiddleware{&noOpWorkerMiddleware{}},
 	})
 	require.NoError(t, err)
 
@@ -8564,14 +8721,20 @@ func Test_NewClient_Overrides(t *testing.T) {
 	require.Equal(t, 3*time.Hour, jobCleaner.Config.DiscardedJobRetentionPeriod)
 	require.True(t, jobCleaner.StaggerStartupIsDisabled())
 
+	now := time.Now().UTC()
 	enqueuer := maintenance.GetService[*maintenance.PeriodicJobEnqueuer](client.queueMaintainer)
 	require.Equal(t, int32(123_456), enqueuer.Config.AdvisoryLockPrefix)
+	require.True(t, enqueuer.Config.DurablePeriodicJobsEnabled)
+	require.Equal(t, now, enqueuer.Config.NextRunAtRatchetFunc(now.Add(-time.Hour), now))
+	require.IsType(t, &riverpilot.DurablePeriodicJobPilot{}, enqueuer.Config.Pilot)
+	require.Equal(t, 4*time.Hour, enqueuer.Config.StaleThreshold)
+	require.Equal(t, 5*time.Minute, enqueuer.Config.StartStaggerSpread)
+	require.Equal(t, -1, enqueuer.Config.StartStaggerThreshold)
 	require.True(t, enqueuer.StaggerStartupIsDisabled())
 
 	reindexer := maintenance.GetService[*maintenance.Reindexer](client.queueMaintainer)
 	// Assert the exact list so index list changes require explicit test updates.
 	require.Equal(t, []string{"custom_index", "other_index"}, reindexer.Config.IndexNames)
-	now := time.Now().UTC()
 	require.Equal(t, now.Add(time.Hour), reindexer.Config.ScheduleFunc(now))
 
 	require.Equal(t, errorHandler, client.config.ErrorHandler)
@@ -8826,6 +8989,19 @@ func Test_NewClient_MissingParameters(t *testing.T) {
 	})
 }
 
+func Test_NewClient_SQLiteDurablePeriodicJobsUnsupported(t *testing.T) {
+	t.Parallel()
+
+	_, err := NewClient(NewDriverSQLite(nil), &Config{
+		DurablePeriodicJobs: DurablePeriodicJobsConfig{Enabled: true},
+	})
+	require.ErrorIs(t, err, errUnsupportedDurablePeriodicJobs)
+
+	client, err := NewClient(NewDriverSQLite(nil), &Config{})
+	require.NoError(t, err)
+	require.NotNil(t, client)
+}
+
 func Test_NewClient_Validations(t *testing.T) {
 	t.Parallel()
 
@@ -8835,6 +9011,27 @@ func Test_NewClient_Validations(t *testing.T) {
 		wantErr        error
 		validateResult func(*testing.T, *Client[pgx.Tx])
 	}{
+		{
+			name: "DurablePeriodicJobs StaleThreshold cannot be negative",
+			configFunc: func(config *Config) {
+				config.DurablePeriodicJobs.StaleThreshold = -time.Second
+			},
+			wantErr: errors.New("DurablePeriodicJobs.StaleThreshold must be greater than zero"),
+		},
+		{
+			name: "DurablePeriodicJobs StartStaggerSpread cannot be less than one millisecond",
+			configFunc: func(config *Config) {
+				config.DurablePeriodicJobs.StartStaggerSpread = time.Millisecond - 1
+			},
+			wantErr: errors.New("DurablePeriodicJobs.StartStaggerSpread must be at least 1ms"),
+		},
+		{
+			name: "DurablePeriodicJobs StartStaggerThreshold cannot be less than negative one",
+			configFunc: func(config *Config) {
+				config.DurablePeriodicJobs.StartStaggerThreshold = -2
+			},
+			wantErr: errors.New("DurablePeriodicJobs.StartStaggerThreshold cannot be less than -1"),
+		},
 		{
 			name:       "CompletedJobRetentionPeriod cannot be less than zero",
 			configFunc: func(config *Config) { config.CompletedJobRetentionPeriod = -1 * time.Second },
@@ -9950,6 +10147,20 @@ func NewDriverPollOnly(dbPool *pgxpool.Pool) *DriverPollOnly {
 }
 
 func (d *DriverPollOnly) SupportsListener() bool { return false }
+
+// DriverSQLite simulates the SQLite database name without adding the SQLite
+// module as a top-level dependency.
+type DriverSQLite struct {
+	riverpgxv5.Driver
+}
+
+func NewDriverSQLite(dbPool *pgxpool.Pool) *DriverSQLite {
+	return &DriverSQLite{
+		Driver: *riverpgxv5.New(dbPool),
+	}
+}
+
+func (d *DriverSQLite) DatabaseName() string { return riverdriver.DatabaseNameSQLite }
 
 // DriverWithoutListenNotify simulates a driver without any listen/notify
 // support at all. An example of this is SQLite through `riversqlite` where

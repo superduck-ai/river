@@ -135,35 +135,15 @@ type PilotPeriodicJob interface {
 }
 
 // PeriodicJob represents a durable periodic job.
-//
-// TODO: Get rid of this in favor of rivertype.PeriodicJob the next time we're
-// making River <-> River Pro API contract changes.
-type PeriodicJob struct {
-	ID        string
-	CreatedAt time.Time
-	NextRunAt time.Time
-	UpdatedAt time.Time
-}
+type PeriodicJob = rivertype.DurablePeriodicJob
 
-type PeriodicJobGetAllParams struct {
-	Schema string
-}
+type PeriodicJobGetAllParams = riverdriver.PeriodicJobGetAllParams
 
-type PeriodicJobKeepAliveAndReapParams struct {
-	ID     []string
-	Schema string
-}
+type PeriodicJobKeepAliveAndReapParams = riverdriver.PeriodicJobKeepAliveAndReapParams
 
-type PeriodicJobUpsertManyParams struct {
-	Jobs   []*PeriodicJobUpsertParams
-	Schema string
-}
+type PeriodicJobUpsertManyParams = riverdriver.PeriodicJobUpsertManyParams
 
-type PeriodicJobUpsertParams struct {
-	ID        string
-	NextRunAt time.Time
-	UpdatedAt time.Time
-}
+type PeriodicJobUpsertParams = riverdriver.PeriodicJobUpsertParams
 
 type ProducerState interface {
 	JobFinish(job *rivertype.JobRow)

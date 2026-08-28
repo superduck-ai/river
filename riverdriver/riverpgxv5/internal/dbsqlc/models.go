@@ -101,6 +101,13 @@ type RiverNotification struct {
 	Topic     string
 }
 
+type RiverPeriodicJob struct {
+	ID        string
+	CreatedAt time.Time
+	NextRunAt time.Time
+	UpdatedAt time.Time
+}
+
 type RiverQueue struct {
 	Name      string
 	CreatedAt time.Time

@@ -34,6 +34,7 @@ func Exercise[TTx any](ctx context.Context, t *testing.T,
 	exerciseDriverPool(ctx, t, driverWithSchema, executorWithTx)
 	exerciseMigration(ctx, t, driverWithSchema, executorWithTx)
 	exerciseNotification(ctx, t, executorWithTx)
+	exercisePeriodicJob(ctx, t, driverWithSchema, executorWithTx)
 	exerciseSQLFragments(ctx, t, executorWithTx)
 	exerciseExecutorTx(ctx, t, driverWithSchema, executorWithTx)
 	exerciseSchemaIntrospection(ctx, t, driverWithSchema, executorWithTx)

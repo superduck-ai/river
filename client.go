@@ -43,6 +43,10 @@ import (
 )
 
 const (
+	durablePeriodicJobsStaleThresholdDefault        = 24 * time.Hour
+	durablePeriodicJobsStartStaggerSpreadDefault    = 1 * time.Minute
+	durablePeriodicJobsStartStaggerThresholdDefault = 500
+
 	FetchCooldownDefault = 100 * time.Millisecond
 	FetchCooldownMin     = 1 * time.Millisecond
 
@@ -84,6 +88,61 @@ type TestConfig struct {
 
 	// Time is a time generator to make time stubbable in tests.
 	Time rivertype.TimeGenerator
+}
+
+// DurablePeriodicJobsConfig configures periodic jobs whose next run times are
+// persisted to the database. Only periodic jobs with a configured ID are made
+// durable; periodic jobs without an ID remain in-memory only.
+type DurablePeriodicJobsConfig struct {
+	// Enabled activates durable periodic jobs.
+	Enabled bool
+
+	// NextRunAtRatchetFunc is retained for configuration compatibility, but is
+	// not currently invoked. Restored run times that are already due are skipped
+	// and recalculated from the current time.
+	NextRunAtRatchetFunc func(nextRunAt, now time.Time) time.Time
+
+	// StaleThreshold controls how long records for periodic jobs that are no
+	// longer registered are retained. Defaults to 24 hours.
+	StaleThreshold time.Duration
+
+	// StartStaggerSpread is retained for configuration compatibility, but is not
+	// currently used. Defaults to one minute.
+	StartStaggerSpread time.Duration
+
+	// StartStaggerThreshold is retained for configuration compatibility, but is
+	// not currently used. Defaults to 500. Set to -1 to disable start
+	// staggering if support is added in the future.
+	StartStaggerThreshold int
+}
+
+func (c DurablePeriodicJobsConfig) validate() error {
+	if c.StaleThreshold <= 0 {
+		return errors.New("DurablePeriodicJobs.StaleThreshold must be greater than zero")
+	}
+	if c.StartStaggerSpread < time.Millisecond {
+		return errors.New("DurablePeriodicJobs.StartStaggerSpread must be at least 1ms")
+	}
+	if c.StartStaggerThreshold < -1 {
+		return errors.New("DurablePeriodicJobs.StartStaggerThreshold cannot be less than -1")
+	}
+
+	return nil
+}
+
+func (c DurablePeriodicJobsConfig) withDefaults() DurablePeriodicJobsConfig {
+	ratchetFunc := c.NextRunAtRatchetFunc
+	if ratchetFunc == nil {
+		ratchetFunc = func(nextRunAt, _ time.Time) time.Time { return nextRunAt }
+	}
+
+	return DurablePeriodicJobsConfig{
+		Enabled:               c.Enabled,
+		NextRunAtRatchetFunc:  ratchetFunc,
+		StaleThreshold:        cmp.Or(c.StaleThreshold, durablePeriodicJobsStaleThresholdDefault),
+		StartStaggerSpread:    cmp.Or(c.StartStaggerSpread, durablePeriodicJobsStartStaggerSpreadDefault),
+		StartStaggerThreshold: cmp.Or(c.StartStaggerThreshold, durablePeriodicJobsStartStaggerThresholdDefault),
+	}
 }
 
 // Config is the configuration for a Client.
@@ -135,6 +194,10 @@ type Config struct {
 	//
 	// Defaults to 7 days.
 	DiscardedJobRetentionPeriod time.Duration
+
+	// DurablePeriodicJobs configures periodic jobs whose next run times are
+	// persisted to the database.
+	DurablePeriodicJobs DurablePeriodicJobsConfig
 
 	// ErrorHandler can be configured to be invoked in case of an error or panic
 	// occurring in a job. This is often useful for logging and exception
@@ -513,6 +576,7 @@ func (c *Config) WithDefaults() *Config {
 		CancelledJobRetentionPeriod: cmp.Or(c.CancelledJobRetentionPeriod, riversharedmaintenance.CancelledJobRetentionPeriodDefault),
 		CompletedJobRetentionPeriod: cmp.Or(c.CompletedJobRetentionPeriod, riversharedmaintenance.CompletedJobRetentionPeriodDefault),
 		DiscardedJobRetentionPeriod: cmp.Or(c.DiscardedJobRetentionPeriod, riversharedmaintenance.DiscardedJobRetentionPeriodDefault),
+		DurablePeriodicJobs:         c.DurablePeriodicJobs.withDefaults(),
 		ErrorHandler:                c.ErrorHandler,
 		FetchCooldown:               cmp.Or(c.FetchCooldown, FetchCooldownDefault),
 		FetchPollInterval:           cmp.Or(c.FetchPollInterval, FetchPollIntervalDefault),
@@ -556,6 +620,9 @@ func (c *Config) validate() error {
 	}
 	if c.DiscardedJobRetentionPeriod < -1 {
 		return errors.New("DiscardedJobRetentionPeriod cannot be less than zero, except for -1 (infinite)")
+	}
+	if err := c.DurablePeriodicJobs.validate(); err != nil {
+		return err
 	}
 	if c.FetchCooldown < FetchCooldownMin {
 		return fmt.Errorf("FetchCooldown must be at least %s", FetchCooldownMin)
@@ -773,9 +840,10 @@ var (
 	// return this error.
 	ErrNotFound = rivertype.ErrNotFound
 
-	errMissingConfig                 = errors.New("missing config")
-	errMissingDatabasePoolWithQueues = errors.New("must have a non-nil database pool to execute jobs (either use a driver with database pool or don't configure Queues)")
-	errMissingDriver                 = errors.New("missing database driver (try wrapping a Pgx pool with river/riverdriver/riverpgxv5.New)")
+	errMissingConfig                  = errors.New("missing config")
+	errMissingDatabasePoolWithQueues  = errors.New("must have a non-nil database pool to execute jobs (either use a driver with database pool or don't configure Queues)")
+	errMissingDriver                  = errors.New("missing database driver (try wrapping a Pgx pool with river/riverdriver/riverpgxv5.New)")
+	errUnsupportedDurablePeriodicJobs = errors.New("DurablePeriodicJobs are only supported by PostgreSQL drivers")
 )
 
 // NewClient creates a new Client with the given database driver and
@@ -817,6 +885,9 @@ func NewClient[TTx any](driver riverdriver.Driver[TTx], config *Config) (*Client
 
 	if err := config.validate(); err != nil {
 		return nil, err
+	}
+	if config.DurablePeriodicJobs.Enabled && driver.DatabaseName() != riverdriver.DatabaseNamePostgres {
+		return nil, errUnsupportedDurablePeriodicJobs
 	}
 
 	archetype := baseservice.NewArchetype(config.Logger)
@@ -987,12 +1058,22 @@ func NewClient[TTx any](driver riverdriver.Driver[TTx], config *Config) (*Client
 		}
 
 		{
+			periodicJobPilot := riverpilot.PilotPeriodicJob(client.pilot)
+			if config.DurablePeriodicJobs.Enabled {
+				periodicJobPilot = &riverpilot.DurablePeriodicJobPilot{}
+			}
+
 			periodicJobEnqueuer, err := maintenance.NewPeriodicJobEnqueuer(archetype, &maintenance.PeriodicJobEnqueuerConfig{
-				AdvisoryLockPrefix: config.AdvisoryLockPrefix,
-				PluginLookupGlobal: client.pluginLookupGlobal,
-				Insert:             client.insertMany,
-				Pilot:              client.pilot,
-				Schema:             config.Schema,
+				AdvisoryLockPrefix:         config.AdvisoryLockPrefix,
+				DurablePeriodicJobsEnabled: config.DurablePeriodicJobs.Enabled,
+				Insert:                     client.insertMany,
+				NextRunAtRatchetFunc:       config.DurablePeriodicJobs.NextRunAtRatchetFunc,
+				Pilot:                      periodicJobPilot,
+				PluginLookupGlobal:         client.pluginLookupGlobal,
+				Schema:                     config.Schema,
+				StaleThreshold:             config.DurablePeriodicJobs.StaleThreshold,
+				StartStaggerSpread:         config.DurablePeriodicJobs.StartStaggerSpread,
+				StartStaggerThreshold:      config.DurablePeriodicJobs.StartStaggerThreshold,
 			}, driver.GetExecutor())
 			if err != nil {
 				return nil, err

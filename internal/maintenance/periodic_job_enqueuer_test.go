@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/riverqueue/river/rivershared/riversharedtest"
 	"github.com/riverqueue/river/rivershared/startstop"
 	"github.com/riverqueue/river/rivershared/startstoptest"
+	"github.com/riverqueue/river/rivershared/testsignal"
 	"github.com/riverqueue/river/rivershared/util/randutil"
 	"github.com/riverqueue/river/rivershared/util/sliceutil"
 	"github.com/riverqueue/river/rivertype"
@@ -822,10 +824,438 @@ func TestPeriodicJobEnqueuer(t *testing.T) {
 		require.Equal(t, 1*time.Hour, svc.timeUntilNextRun())
 	})
 
+	t.Run("DurableKeepAlivePreservesNextRunAt", func(t *testing.T) {
+		t.Parallel()
+
+		svc, bundle := setup(t)
+		now := svc.Time.StubNow(time.Now().UTC())
+		svc.Config.DurablePeriodicJobsEnabled = true
+		svc.Config.StaleThreshold = 24 * time.Hour
+
+		_, err := svc.AddSafely(&PeriodicJob{
+			ConstructorFunc: jobConstructorFunc("active", false),
+			ID:              "active",
+			ScheduleFunc:    periodicIntervalSchedule(time.Minute),
+		})
+		require.NoError(t, err)
+
+		activeNextRunAt := now.Add(time.Minute)
+		svc.durablePeriodicJobs["active"] = &riverpilot.PeriodicJob{
+			ID:        "active",
+			NextRunAt: activeNextRunAt,
+			UpdatedAt: now,
+		}
+		svc.durablePeriodicJobs["reaped"] = &riverpilot.PeriodicJob{
+			ID:        "reaped",
+			NextRunAt: now.Add(time.Hour),
+			UpdatedAt: now.Add(-48 * time.Hour),
+		}
+
+		bundle.pilotMock.PeriodicJobKeepAliveAndReapMock = func(ctx context.Context, exec riverdriver.Executor, params *riverpilot.PeriodicJobKeepAliveAndReapParams) ([]*riverpilot.PeriodicJob, error) {
+			require.Equal(t, []string{"active"}, params.ID)
+			return []*riverpilot.PeriodicJob{
+				{ID: "active", NextRunAt: now.Add(-time.Hour), UpdatedAt: now},
+				{ID: "reaped", NextRunAt: now.Add(time.Hour), UpdatedAt: now.Add(-48 * time.Hour)},
+			}, nil
+		}
+
+		keepAliveService := startstop.StartStopFunc(svc.periodicJobKeepAliveAndReapPeriodically)
+		require.NoError(t, keepAliveService.Start(ctx))
+		t.Cleanup(keepAliveService.Stop)
+
+		svc.TestSignals.PeriodicJobKeepAliveAndReap.WaitOrTimeout()
+
+		svc.mu.RLock()
+		defer svc.mu.RUnlock()
+
+		require.Equal(t, activeNextRunAt, svc.durablePeriodicJobs["active"].NextRunAt)
+		require.NotContains(t, svc.durablePeriodicJobs, "reaped")
+	})
+
+	t.Run("DurableFailuresPreserveNextRunAt", func(t *testing.T) {
+		t.Parallel()
+
+		tests := []struct {
+			name          string
+			configureFunc func(*testing.T, *PeriodicJobEnqueuer, *testBundle, *testsignal.TestSignal[struct{}])
+		}{
+			{
+				name: "Begin",
+				configureFunc: func(t *testing.T, svc *PeriodicJobEnqueuer, bundle *testBundle, failed *testsignal.TestSignal[struct{}]) {
+					t.Helper()
+					svc.exec = newPeriodicJobBeginErrorExecutor(bundle.exec, 2, failed)
+				},
+			},
+			{
+				name: "Commit",
+				configureFunc: func(t *testing.T, svc *PeriodicJobEnqueuer, bundle *testBundle, failed *testsignal.TestSignal[struct{}]) {
+					t.Helper()
+					svc.Config.Pilot = &riverpilot.DurablePeriodicJobPilot{}
+					svc.exec = newPeriodicJobCommitErrorExecutor(bundle.exec, 2, failed)
+				},
+			},
+			{
+				name: "Insert",
+				configureFunc: func(t *testing.T, svc *PeriodicJobEnqueuer, bundle *testBundle, failed *testsignal.TestSignal[struct{}]) {
+					t.Helper()
+					svc.Config.Insert = func(ctx context.Context, tx riverdriver.ExecutorTx, insertParams []*rivertype.JobInsertParams) ([]*rivertype.JobInsertResult, error) {
+						failed.Signal(struct{}{})
+						return nil, errors.New("insert failed")
+					}
+				},
+			},
+			{
+				name: "InsertAfterWrite",
+				configureFunc: func(t *testing.T, svc *PeriodicJobEnqueuer, bundle *testBundle, failed *testsignal.TestSignal[struct{}]) {
+					t.Helper()
+					insertFunc := makeInsertFunc(bundle.schema)
+					svc.Config.Insert = func(ctx context.Context, tx riverdriver.ExecutorTx, insertParams []*rivertype.JobInsertParams) ([]*rivertype.JobInsertResult, error) {
+						if _, err := insertFunc(ctx, tx, insertParams); err != nil {
+							return nil, err
+						}
+						failed.Signal(struct{}{})
+						return nil, errors.New("insert failed after database write")
+					}
+				},
+			},
+			{
+				name: "Upsert",
+				configureFunc: func(t *testing.T, svc *PeriodicJobEnqueuer, bundle *testBundle, failed *testsignal.TestSignal[struct{}]) {
+					t.Helper()
+					var callCount atomic.Int32
+					bundle.pilotMock.PeriodicJobUpsertManyMock = func(ctx context.Context, exec riverdriver.Executor, params *riverpilot.PeriodicJobUpsertManyParams) ([]*riverpilot.PeriodicJob, error) {
+						if callCount.Add(1) == 2 {
+							failed.Signal(struct{}{})
+							return nil, errors.New("upsert failed")
+						}
+						return nil, nil
+					}
+				},
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+
+				svc, bundle := setup(t)
+				nextRunAt := time.Now().UTC().Add(500 * time.Millisecond)
+				svc.Config.DurablePeriodicJobsEnabled = true
+				svc.Config.StaleThreshold = 24 * time.Hour
+				svc.Config.StartStaggerThreshold = -1
+				_, err := bundle.exec.PeriodicJobUpsertMany(ctx, &riverdriver.PeriodicJobUpsertManyParams{
+					Jobs: []*riverdriver.PeriodicJobUpsertParams{{
+						ID:        "failure",
+						NextRunAt: nextRunAt,
+						UpdatedAt: time.Now().UTC(),
+					}},
+					Schema: bundle.schema,
+				})
+				require.NoError(t, err)
+				bundle.pilotMock.PeriodicJobGetAllMock = func(ctx context.Context, exec riverdriver.Executor, params *riverpilot.PeriodicJobGetAllParams) ([]*riverpilot.PeriodicJob, error) {
+					return []*riverpilot.PeriodicJob{{ID: "failure", NextRunAt: nextRunAt}}, nil
+				}
+
+				var failed testsignal.TestSignal[struct{}]
+				failed.Init(t)
+				tt.configureFunc(t, svc, bundle, &failed)
+
+				handle, err := svc.AddSafely(&PeriodicJob{
+					ConstructorFunc: jobConstructorFunc("failure", false),
+					ID:              "failure",
+					ScheduleFunc:    periodicIntervalSchedule(10 * time.Second),
+				})
+				require.NoError(t, err)
+
+				startService(t, svc)
+				failed.WaitOrTimeout()
+				svc.Stop()
+
+				require.Equal(t, nextRunAt, svc.periodicJobs[handle].nextRunAt)
+				requireNJobs(t, bundle, "failure", 0)
+
+				periodicJobs, err := bundle.exec.PeriodicJobGetAll(ctx, &riverdriver.PeriodicJobGetAllParams{Schema: bundle.schema})
+				require.NoError(t, err)
+				require.Len(t, periodicJobs, 1)
+				require.Equal(t, nextRunAt, periodicJobs[0].NextRunAt)
+			})
+		}
+	})
+
+	t.Run("DurableFailureRetriesAfterBackoffAndCommitsOnce", func(t *testing.T) {
+		t.Parallel()
+
+		svc, bundle := setup(t)
+		nextRunAt := time.Now().UTC().Add(500 * time.Millisecond)
+		svc.Config.DurablePeriodicJobsEnabled = true
+		svc.Config.Pilot = &riverpilot.DurablePeriodicJobPilot{}
+		svc.Config.StaleThreshold = 24 * time.Hour
+		svc.Config.StartStaggerThreshold = -1
+		_, err := bundle.exec.PeriodicJobUpsertMany(ctx, &riverdriver.PeriodicJobUpsertManyParams{
+			Jobs: []*riverdriver.PeriodicJobUpsertParams{{
+				ID:        "retry",
+				NextRunAt: nextRunAt,
+				UpdatedAt: time.Now().UTC(),
+			}},
+			Schema: bundle.schema,
+		})
+		require.NoError(t, err)
+
+		var (
+			failedAt   time.Time
+			failed     testsignal.TestSignal[struct{}]
+			insertCall atomic.Int32
+		)
+		failed.Init(t)
+		insertFunc := makeInsertFunc(bundle.schema)
+		svc.Config.Insert = func(ctx context.Context, tx riverdriver.ExecutorTx, insertParams []*rivertype.JobInsertParams) ([]*rivertype.JobInsertResult, error) {
+			if _, err := insertFunc(ctx, tx, insertParams); err != nil {
+				return nil, err
+			}
+			if insertCall.Add(1) == 1 {
+				failedAt = time.Now()
+				failed.Signal(struct{}{})
+				return nil, errors.New("fail once after insert")
+			}
+			return nil, nil
+		}
+
+		_, err = svc.AddSafely(&PeriodicJob{
+			ConstructorFunc: jobConstructorFunc("retry", false),
+			ID:              "retry",
+			ScheduleFunc:    periodicIntervalSchedule(10 * time.Second),
+		})
+		require.NoError(t, err)
+
+		startService(t, svc)
+		failed.WaitOrTimeout()
+		svc.TestSignals.InsertedJobs.WaitOrTimeout()
+		svc.Stop()
+
+		require.GreaterOrEqual(t, time.Since(failedAt), periodicJobEnqueuerRetryInterval)
+		require.Equal(t, int32(2), insertCall.Load())
+		requireNJobs(t, bundle, "retry", 1)
+
+		periodicJobs, err := bundle.exec.PeriodicJobGetAll(ctx, &riverdriver.PeriodicJobGetAllParams{Schema: bundle.schema})
+		require.NoError(t, err)
+		require.Len(t, periodicJobs, 1)
+		require.Equal(t, nextRunAt.Add(10*time.Second), periodicJobs[0].NextRunAt)
+	})
+
+	t.Run("DurableKeepAliveResultCannotOverwriteCommittedCursor", func(t *testing.T) {
+		t.Parallel()
+
+		svc, bundle := setup(t)
+		now := time.Now().UTC()
+		oldNextRunAt := now.Add(500 * time.Millisecond)
+		newNextRunAt := oldNextRunAt.Add(10 * time.Second)
+		svc.Config.DurablePeriodicJobsEnabled = true
+		svc.Config.StaleThreshold = 24 * time.Hour
+		svc.Config.StartStaggerThreshold = -1
+
+		initialPeriodicJobs := []*riverpilot.PeriodicJob{
+			{ID: "active", NextRunAt: oldNextRunAt, UpdatedAt: now},
+			{ID: "registered-returned", NextRunAt: now.Add(time.Hour), UpdatedAt: now.Add(-48 * time.Hour)},
+			{ID: "unregistered-reaped", NextRunAt: now.Add(2 * time.Hour), UpdatedAt: now.Add(-48 * time.Hour)},
+		}
+		bundle.pilotMock.PeriodicJobGetAllMock = func(ctx context.Context, exec riverdriver.Executor, params *riverpilot.PeriodicJobGetAllParams) ([]*riverpilot.PeriodicJob, error) {
+			return initialPeriodicJobs, nil
+		}
+
+		var (
+			keepAliveRead    testsignal.TestSignal[struct{}]
+			releaseKeepAlive testsignal.TestSignal[struct{}]
+		)
+		keepAliveRead.Init(t)
+		releaseKeepAlive.Init(t)
+		bundle.pilotMock.PeriodicJobKeepAliveAndReapMock = func(ctx context.Context, exec riverdriver.Executor, params *riverpilot.PeriodicJobKeepAliveAndReapParams) ([]*riverpilot.PeriodicJob, error) {
+			keepAliveRead.Signal(struct{}{})
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-releaseKeepAlive.WaitC():
+				return initialPeriodicJobs, nil
+			}
+		}
+
+		_, err := svc.AddManySafely([]*PeriodicJob{
+			{ConstructorFunc: jobConstructorFunc("active", false), ID: "active", ScheduleFunc: periodicIntervalSchedule(10 * time.Second)},
+			{ConstructorFunc: jobConstructorFunc("registered-returned", false), ID: "registered-returned", ScheduleFunc: periodicIntervalSchedule(time.Hour)},
+		})
+		require.NoError(t, err)
+
+		startService(t, svc)
+		keepAliveRead.WaitOrTimeout()
+		svc.TestSignals.InsertedJobs.WaitOrTimeout()
+
+		svc.mu.RLock()
+		require.Equal(t, newNextRunAt, svc.durablePeriodicJobs["active"].NextRunAt)
+		svc.mu.RUnlock()
+
+		releaseKeepAlive.Signal(struct{}{})
+		svc.TestSignals.PeriodicJobKeepAliveAndReap.WaitOrTimeout()
+		svc.Stop()
+
+		svc.mu.RLock()
+		defer svc.mu.RUnlock()
+		require.Equal(t, newNextRunAt, svc.durablePeriodicJobs["active"].NextRunAt)
+		require.Contains(t, svc.durablePeriodicJobs, "registered-returned")
+		require.NotContains(t, svc.durablePeriodicJobs, "unregistered-reaped")
+	})
+
+	t.Run("DurableMissedTicksSkipped", func(t *testing.T) {
+		t.Parallel()
+
+		svc, bundle := setup(t)
+		now := svc.Time.StubNow(time.Now().UTC())
+		nextRunAt := now.Add(-2500 * time.Millisecond)
+		svc.Config.DurablePeriodicJobsEnabled = true
+		svc.Config.NextRunAtRatchetFunc = func(_, now time.Time) time.Time { return now.Add(24 * time.Hour) }
+		svc.Config.StaleThreshold = 24 * time.Hour
+		svc.Config.StartStaggerSpread = time.Millisecond
+		svc.Config.StartStaggerThreshold = 1
+		bundle.pilotMock.PeriodicJobGetAllMock = func(ctx context.Context, exec riverdriver.Executor, params *riverpilot.PeriodicJobGetAllParams) ([]*riverpilot.PeriodicJob, error) {
+			return []*riverpilot.PeriodicJob{{ID: "skip-missed", NextRunAt: nextRunAt}}, nil
+		}
+
+		_, err := svc.AddSafely(&PeriodicJob{
+			ConstructorFunc: jobConstructorFunc("skip-missed", false),
+			ID:              "skip-missed",
+			ScheduleFunc:    periodicIntervalSchedule(time.Second),
+		})
+		require.NoError(t, err)
+
+		startService(t, svc)
+		svc.TestSignals.PeriodicJobUpserted.WaitOrTimeout()
+		svc.Stop()
+
+		requireNJobs(t, bundle, "skip-missed", 0)
+
+		svc.mu.RLock()
+		defer svc.mu.RUnlock()
+		require.Equal(t, now.Add(time.Second), svc.periodicJobs[0].nextRunAt)
+		require.Equal(t, now.Add(time.Second), svc.durablePeriodicJobs["skip-missed"].NextRunAt)
+	})
+
+	t.Run("DurableRemoveAndReaddRestoresCursor", func(t *testing.T) {
+		t.Parallel()
+
+		svc, bundle := setup(t)
+		nextRunAt := time.Now().UTC().Add(time.Hour)
+		svc.Config.DurablePeriodicJobsEnabled = true
+		svc.Config.StaleThreshold = 24 * time.Hour
+		svc.Config.StartStaggerThreshold = -1
+		bundle.pilotMock.PeriodicJobGetAllMock = func(ctx context.Context, exec riverdriver.Executor, params *riverpilot.PeriodicJobGetAllParams) ([]*riverpilot.PeriodicJob, error) {
+			return []*riverpilot.PeriodicJob{{ID: "readded", NextRunAt: nextRunAt}}, nil
+		}
+
+		handle, err := svc.AddSafely(&PeriodicJob{
+			ConstructorFunc: jobConstructorFunc("readded", false),
+			ID:              "readded",
+			ScheduleFunc:    periodicIntervalSchedule(time.Minute),
+		})
+		require.NoError(t, err)
+
+		startService(t, svc)
+		svc.TestSignals.PeriodicJobUpserted.WaitOrTimeout()
+		svc.Remove(handle)
+
+		readdedHandle, err := svc.AddSafely(&PeriodicJob{
+			ConstructorFunc: jobConstructorFunc("readded", false),
+			ID:              "readded",
+			ScheduleFunc:    periodicIntervalSchedule(2 * time.Minute),
+		})
+		require.NoError(t, err)
+		svc.TestSignals.PeriodicJobUpserted.WaitOrTimeout()
+		svc.Stop()
+
+		require.Equal(t, nextRunAt, svc.periodicJobs[readdedHandle].nextRunAt)
+	})
+
+	t.Run("NonDurableRemoveAndReaddStartsFresh", func(t *testing.T) {
+		t.Parallel()
+
+		svc, _ := setup(t)
+		now := svc.Time.StubNow(time.Now().UTC())
+
+		handle, err := svc.AddSafely(&PeriodicJob{
+			ConstructorFunc: jobConstructorFunc("non_durable_readded", false),
+			ID:              "non_durable_readded",
+			ScheduleFunc:    periodicIntervalSchedule(time.Minute),
+		})
+		require.NoError(t, err)
+
+		startService(t, svc)
+		svc.TestSignals.PeriodicJobUpserted.WaitOrTimeout()
+
+		svc.mu.RLock()
+		nextRunAt := svc.periodicJobs[handle].nextRunAt
+		numDurablePeriodicJobs := len(svc.durablePeriodicJobs)
+		svc.mu.RUnlock()
+		require.Equal(t, now.Add(time.Minute), nextRunAt)
+		require.Zero(t, numDurablePeriodicJobs)
+
+		svc.Remove(handle)
+		now = svc.Time.StubNow(now.Add(2 * time.Hour))
+
+		readdedHandle, err := svc.AddSafely(&PeriodicJob{
+			ConstructorFunc: jobConstructorFunc("non_durable_readded", false),
+			ID:              "non_durable_readded",
+			ScheduleFunc:    periodicIntervalSchedule(time.Minute),
+		})
+		require.NoError(t, err)
+		svc.TestSignals.PeriodicJobUpserted.WaitOrTimeout()
+		svc.Stop()
+
+		require.Equal(t, now.Add(time.Minute), svc.periodicJobs[readdedHandle].nextRunAt)
+		require.Empty(t, svc.durablePeriodicJobs)
+	})
+
+	t.Run("DurableStaleReapMakesReaddFresh", func(t *testing.T) {
+		t.Parallel()
+
+		svc, bundle := setup(t)
+		now := svc.Time.StubNow(time.Now().UTC())
+		stalePeriodicJob := &riverpilot.PeriodicJob{
+			ID:        "stale-readd",
+			NextRunAt: now.Add(time.Hour),
+			UpdatedAt: now.Add(-48 * time.Hour),
+		}
+		svc.Config.DurablePeriodicJobsEnabled = true
+		svc.Config.StaleThreshold = 24 * time.Hour
+		svc.Config.StartStaggerThreshold = -1
+		bundle.pilotMock.PeriodicJobGetAllMock = func(ctx context.Context, exec riverdriver.Executor, params *riverpilot.PeriodicJobGetAllParams) ([]*riverpilot.PeriodicJob, error) {
+			return []*riverpilot.PeriodicJob{stalePeriodicJob}, nil
+		}
+		bundle.pilotMock.PeriodicJobKeepAliveAndReapMock = func(ctx context.Context, exec riverdriver.Executor, params *riverpilot.PeriodicJobKeepAliveAndReapParams) ([]*riverpilot.PeriodicJob, error) {
+			require.Empty(t, params.ID)
+			require.Equal(t, now.Add(-24*time.Hour), params.StaleUpdatedAtHorizon)
+			require.Equal(t, now, params.UpdatedAt)
+			return []*riverpilot.PeriodicJob{stalePeriodicJob}, nil
+		}
+
+		startService(t, svc)
+		svc.TestSignals.PeriodicJobKeepAliveAndReap.WaitOrTimeout()
+
+		handle, err := svc.AddSafely(&PeriodicJob{
+			ConstructorFunc: jobConstructorFunc("stale-readd", false),
+			ID:              "stale-readd",
+			ScheduleFunc:    periodicIntervalSchedule(2 * time.Hour),
+		})
+		require.NoError(t, err)
+		svc.TestSignals.PeriodicJobUpserted.WaitOrTimeout()
+		svc.Stop()
+
+		require.Equal(t, now.Add(2*time.Hour), svc.periodicJobs[handle].nextRunAt)
+	})
+
 	t.Run("InvokesPilotStartupDurableState", func(t *testing.T) {
 		t.Parallel()
 
 		svc, bundle := setup(t)
+		svc.Config.DurablePeriodicJobsEnabled = true
+		svc.Config.StaleThreshold = 24 * time.Hour
+		svc.Config.StartStaggerThreshold = -1
 
 		now := time.Now()
 
@@ -920,13 +1350,16 @@ func TestPeriodicJobEnqueuer(t *testing.T) {
 		t.Parallel()
 
 		svc, bundle := setup(t)
+		svc.Config.DurablePeriodicJobsEnabled = true
+		svc.Config.StaleThreshold = 24 * time.Hour
+		svc.Config.StartStaggerThreshold = -1
 
-		now := time.Now()
+		nextRunAt := time.Now().Add(500 * time.Millisecond)
 
 		bundle.pilotMock.PeriodicJobGetAllMock = func(ctx context.Context, exec riverdriver.Executor, params *riverpilot.PeriodicJobGetAllParams) ([]*riverpilot.PeriodicJob, error) {
 			require.Equal(t, bundle.schema, params.Schema)
 			return []*riverpilot.PeriodicJob{
-				{ID: "pilot_due_job", NextRunAt: now.Add(-1 * time.Second)},
+				{ID: "pilot_due_job", NextRunAt: nextRunAt},
 			}, nil
 		}
 
@@ -969,7 +1402,7 @@ func TestPeriodicJobEnqueuer(t *testing.T) {
 			{"pilot_due_job"},
 		}, insertedPeriodicJobIDs)
 
-		require.WithinDuration(t, now.Add(9*time.Second), svc.periodicJobs[svc.periodicJobIDs["pilot_due_job"]].nextRunAt, time.Microsecond)
+		require.WithinDuration(t, nextRunAt.Add(10*time.Second), svc.periodicJobs[svc.periodicJobIDs["pilot_due_job"]].nextRunAt, time.Microsecond)
 	})
 
 	t.Run("PilotNotInvokedWithoutID", func(t *testing.T) {
@@ -1131,6 +1564,9 @@ func TestPeriodicJobEnqueuer(t *testing.T) {
 		t.Parallel()
 
 		svc, bundle := setup(t)
+		svc.Config.DurablePeriodicJobsEnabled = true
+		svc.Config.StaleThreshold = 24 * time.Hour
+		svc.Config.StartStaggerThreshold = -1
 
 		_, err := svc.AddManySafely([]*PeriodicJob{
 			{ID: "periodic_job_10s", ScheduleFunc: periodicIntervalSchedule(100 * time.Millisecond), ConstructorFunc: jobConstructorFunc("periodic_job_10s", false)},
@@ -1139,11 +1575,12 @@ func TestPeriodicJobEnqueuer(t *testing.T) {
 		require.NoError(t, err)
 
 		now := time.Now()
+		nearNextRunAt := now.Add(500 * time.Millisecond)
 
 		bundle.pilotMock.PeriodicJobGetAllMock = func(ctx context.Context, exec riverdriver.Executor, params *riverpilot.PeriodicJobGetAllParams) ([]*riverpilot.PeriodicJob, error) {
 			require.Equal(t, bundle.schema, params.Schema)
 			return []*riverpilot.PeriodicJob{
-				{ID: "periodic_job_10s", NextRunAt: now.Add(-1 * time.Second)}, // will run immediately so we can wait on a test signal
+				{ID: "periodic_job_10s", NextRunAt: nearNextRunAt}, // runs shortly so we can wait on a test signal
 				{ID: "periodic_job_50s", NextRunAt: now.Add(5 * time.Hour)},
 			}, nil
 		}
@@ -1191,14 +1628,14 @@ func TestPeriodicJobEnqueuer(t *testing.T) {
 
 		require.Len(t, svc.periodicJobIDs, 2)
 
+		svc.mu.RLock()
+		defer svc.mu.RUnlock()
+
 		{
 			periodicJob := svc.periodicJobs[svc.periodicJobIDs["periodic_job_10s"]]
-			// This durable job's next one was one second in the past so it'll
-			// be scheduled immediately, despite no RunOnStart attribute. Don't
-			// have to use WithinDuration because the previous `next_run_at` is
-			// used to calculate the next one, meaning we know exactly what its
-			// value will be by comparing to `now`.
-			require.Equal(t, now.Add(-1*time.Second).Add(10*time.Second), periodicJob.nextRunAt)
+			// This durable job's future cursor is restored exactly, then advances
+			// from that anchor after it becomes due.
+			require.Equal(t, nearNextRunAt.Add(10*time.Second), periodicJob.nextRunAt)
 		}
 
 		{
@@ -1222,6 +1659,71 @@ func TestPeriodicJobEnqueuer(t *testing.T) {
 
 		require.EqualError(t, svc.Start(ctx), "hook start error")
 	})
+}
+
+type periodicJobBeginErrorExecutor struct {
+	riverdriver.Executor
+
+	beginCount atomic.Int32
+	failBegin  int32
+	failed     *testsignal.TestSignal[struct{}]
+}
+
+func newPeriodicJobBeginErrorExecutor(exec riverdriver.Executor, failBegin int32, failed *testsignal.TestSignal[struct{}]) *periodicJobBeginErrorExecutor {
+	return &periodicJobBeginErrorExecutor{
+		Executor:  exec,
+		failBegin: failBegin,
+		failed:    failed,
+	}
+}
+
+func (e *periodicJobBeginErrorExecutor) Begin(ctx context.Context) (riverdriver.ExecutorTx, error) {
+	if e.beginCount.Add(1) == e.failBegin {
+		e.failed.Signal(struct{}{})
+		return nil, errors.New("begin failed")
+	}
+
+	return e.Executor.Begin(ctx)
+}
+
+type periodicJobCommitErrorExecutor struct {
+	riverdriver.Executor
+
+	commitCount atomic.Int32
+	failCommit  int32
+	failed      *testsignal.TestSignal[struct{}]
+}
+
+func newPeriodicJobCommitErrorExecutor(exec riverdriver.Executor, failCommit int32, failed *testsignal.TestSignal[struct{}]) *periodicJobCommitErrorExecutor {
+	return &periodicJobCommitErrorExecutor{
+		Executor:   exec,
+		failCommit: failCommit,
+		failed:     failed,
+	}
+}
+
+func (e *periodicJobCommitErrorExecutor) Begin(ctx context.Context) (riverdriver.ExecutorTx, error) {
+	tx, err := e.Executor.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return &periodicJobCommitErrorExecutorTx{ExecutorTx: tx, executor: e}, nil
+}
+
+type periodicJobCommitErrorExecutorTx struct {
+	riverdriver.ExecutorTx
+
+	executor *periodicJobCommitErrorExecutor
+}
+
+func (tx *periodicJobCommitErrorExecutorTx) Commit(ctx context.Context) error {
+	if tx.executor.commitCount.Add(1) == tx.executor.failCommit {
+		tx.executor.failed.Signal(struct{}{})
+		return errors.New("commit failed")
+	}
+
+	return tx.ExecutorTx.Commit(ctx)
 }
 
 type PilotPeriodicJobMock struct {

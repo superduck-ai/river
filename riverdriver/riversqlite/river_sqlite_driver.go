@@ -103,7 +103,9 @@ func (d *Driver) GetMigrationFS(line string) fs.FS {
 func (d *Driver) GetMigrationLines() []string { return []string{riverdriver.MigrationLineMain} }
 func (d *Driver) GetMigrationTruncateTables(line string, version int) []string {
 	if line == riverdriver.MigrationLineMain {
-		return riverdriver.MigrationLineMainTruncateTables(version)
+		return slices.DeleteFunc(riverdriver.MigrationLineMainTruncateTables(version), func(table string) bool {
+			return table == "river_periodic_job"
+		})
 	}
 	panic("migration line does not exist: " + line)
 }
@@ -1187,6 +1189,18 @@ func (e *Executor) NotifyMany(ctx context.Context, params *riverdriver.NotifyMan
 }
 
 func (e *Executor) PGAdvisoryXactLock(ctx context.Context, key int64) (*struct{}, error) {
+	return nil, riverdriver.ErrNotImplemented
+}
+
+func (e *Executor) PeriodicJobGetAll(ctx context.Context, params *riverdriver.PeriodicJobGetAllParams) ([]*rivertype.DurablePeriodicJob, error) {
+	return nil, riverdriver.ErrNotImplemented
+}
+
+func (e *Executor) PeriodicJobKeepAliveAndReap(ctx context.Context, params *riverdriver.PeriodicJobKeepAliveAndReapParams) ([]*rivertype.DurablePeriodicJob, error) {
+	return nil, riverdriver.ErrNotImplemented
+}
+
+func (e *Executor) PeriodicJobUpsertMany(ctx context.Context, params *riverdriver.PeriodicJobUpsertManyParams) ([]*rivertype.DurablePeriodicJob, error) {
 	return nil, riverdriver.ErrNotImplemented
 }
 

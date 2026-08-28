@@ -290,6 +290,9 @@ type Executor interface {
 
 	NotifyMany(ctx context.Context, params *NotifyManyParams) error
 	PGAdvisoryXactLock(ctx context.Context, key int64) (*struct{}, error)
+	PeriodicJobGetAll(ctx context.Context, params *PeriodicJobGetAllParams) ([]*rivertype.DurablePeriodicJob, error)
+	PeriodicJobKeepAliveAndReap(ctx context.Context, params *PeriodicJobKeepAliveAndReapParams) ([]*rivertype.DurablePeriodicJob, error)
+	PeriodicJobUpsertMany(ctx context.Context, params *PeriodicJobUpsertManyParams) ([]*rivertype.DurablePeriodicJob, error)
 
 	QueueCreateOrSetUpdatedAt(ctx context.Context, params *QueueCreateOrSetUpdatedAtParams) (*rivertype.Queue, error)
 	QueueDeleteExpired(ctx context.Context, params *QueueDeleteExpiredParams) ([]string, error)
@@ -855,6 +858,28 @@ type ProducerKeepAliveParams struct {
 	StaleUpdatedAtHorizon time.Time
 }
 
+type PeriodicJobGetAllParams struct {
+	Schema string
+}
+
+type PeriodicJobKeepAliveAndReapParams struct {
+	ID                    []string
+	Schema                string
+	StaleUpdatedAtHorizon time.Time
+	UpdatedAt             time.Time
+}
+
+type PeriodicJobUpsertManyParams struct {
+	Jobs   []*PeriodicJobUpsertParams
+	Schema string
+}
+
+type PeriodicJobUpsertParams struct {
+	ID        string
+	NextRunAt time.Time
+	UpdatedAt time.Time
+}
+
 type QueueCreateOrSetUpdatedAtParams struct {
 	Metadata  []byte
 	Name      string
@@ -963,8 +988,10 @@ func MigrationLineMainTruncateTables(version int) []string {
 		return []string{"river_job", "river_leader", "river_queue"}
 	case 5, 6:
 		return []string{"river_job", "river_leader", "river_queue", "river_client", "river_client_queue"}
-	case 0, 7:
+	case 7:
 		return []string{"river_job", "river_leader", "river_queue", "river_notification"}
+	case 0, 8:
+		return []string{"river_job", "river_leader", "river_queue", "river_notification", "river_periodic_job"}
 	}
 
 	panic(fmt.Sprintf("unrecognized migration version: %d", version))

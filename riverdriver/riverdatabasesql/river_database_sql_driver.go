@@ -898,6 +898,56 @@ func (e *Executor) PGAdvisoryXactLock(ctx context.Context, key int64) (*struct{}
 	return &struct{}{}, interpretError(err)
 }
 
+func (e *Executor) PeriodicJobGetAll(ctx context.Context, params *riverdriver.PeriodicJobGetAllParams) ([]*rivertype.DurablePeriodicJob, error) {
+	periodicJobs, err := dbsqlc.New().PeriodicJobGetAll(schemaTemplateParam(ctx, params.Schema), e.dbtx)
+	if err != nil {
+		return nil, interpretError(err)
+	}
+	return sliceutil.Map(periodicJobs, periodicJobFromInternal), nil
+}
+
+func (e *Executor) PeriodicJobKeepAliveAndReap(ctx context.Context, params *riverdriver.PeriodicJobKeepAliveAndReapParams) ([]*rivertype.DurablePeriodicJob, error) {
+	periodicJobs, err := dbsqlc.New().PeriodicJobKeepAliveAndReap(schemaTemplateParam(ctx, params.Schema), e.dbtx, &dbsqlc.PeriodicJobKeepAliveAndReapParams{
+		IDs:                   params.ID,
+		StaleUpdatedAtHorizon: params.StaleUpdatedAtHorizon,
+		UpdatedAt:             params.UpdatedAt,
+	})
+	if err != nil {
+		return nil, interpretError(err)
+	}
+	return sliceutil.Map(periodicJobs, func(periodicJob *dbsqlc.PeriodicJobKeepAliveAndReapRow) *rivertype.DurablePeriodicJob {
+		return &rivertype.DurablePeriodicJob{
+			CreatedAt: periodicJob.CreatedAt.UTC(),
+			ID:        periodicJob.ID,
+			NextRunAt: periodicJob.NextRunAt.UTC(),
+			UpdatedAt: periodicJob.UpdatedAt.UTC(),
+		}
+	}), nil
+}
+
+func (e *Executor) PeriodicJobUpsertMany(ctx context.Context, params *riverdriver.PeriodicJobUpsertManyParams) ([]*rivertype.DurablePeriodicJob, error) {
+	dbParams := &dbsqlc.PeriodicJobUpsertManyParams{
+		IDs:       make([]string, len(params.Jobs)),
+		NextRunAt: make([]time.Time, len(params.Jobs)),
+		UpdatedAt: make([]time.Time, len(params.Jobs)),
+	}
+	for i, periodicJob := range params.Jobs {
+		if periodicJob == nil {
+			return nil, errors.New("periodic job upsert params cannot contain nil jobs")
+		}
+
+		dbParams.IDs[i] = periodicJob.ID
+		dbParams.NextRunAt[i] = periodicJob.NextRunAt
+		dbParams.UpdatedAt[i] = periodicJob.UpdatedAt
+	}
+
+	periodicJobs, err := dbsqlc.New().PeriodicJobUpsertMany(schemaTemplateParam(ctx, params.Schema), e.dbtx, dbParams)
+	if err != nil {
+		return nil, interpretError(err)
+	}
+	return sliceutil.Map(periodicJobs, periodicJobFromInternal), nil
+}
+
 func (e *Executor) QueueCreateOrSetUpdatedAt(ctx context.Context, params *riverdriver.QueueCreateOrSetUpdatedAtParams) (*rivertype.Queue, error) {
 	queue, err := dbsqlc.New().QueueCreateOrSetUpdatedAt(schemaTemplateParam(ctx, params.Schema), e.dbtx, &dbsqlc.QueueCreateOrSetUpdatedAtParams{
 		Metadata:  cmp.Or(string(params.Metadata), "{}"),
@@ -1249,6 +1299,15 @@ func migrationFromInternal(internal *dbsqlc.RiverMigration) *riverdriver.Migrati
 		CreatedAt: internal.CreatedAt.UTC(),
 		Line:      internal.Line,
 		Version:   int(internal.Version),
+	}
+}
+
+func periodicJobFromInternal(internal *dbsqlc.RiverPeriodicJob) *rivertype.DurablePeriodicJob {
+	return &rivertype.DurablePeriodicJob{
+		CreatedAt: internal.CreatedAt.UTC(),
+		ID:        internal.ID,
+		NextRunAt: internal.NextRunAt.UTC(),
+		UpdatedAt: internal.UpdatedAt.UTC(),
 	}
 }
 

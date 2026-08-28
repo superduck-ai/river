@@ -87,7 +87,8 @@ func (j *PeriodicJob) validate() error {
 type InsertFunc func(ctx context.Context, tx riverdriver.ExecutorTx, insertParams []*rivertype.JobInsertParams) ([]*rivertype.JobInsertResult, error)
 
 type PeriodicJobEnqueuerConfig struct {
-	AdvisoryLockPrefix int32
+	AdvisoryLockPrefix         int32
+	DurablePeriodicJobsEnabled bool
 
 	PluginLookupGlobal *pluginlookup.PluginLookup
 
@@ -103,6 +104,11 @@ type PeriodicJobEnqueuerConfig struct {
 	// Schema where River tables are located. Empty string omits schema, causing
 	// Postgres to default to `search_path`.
 	Schema string
+
+	NextRunAtRatchetFunc  func(nextRunAt, now time.Time) time.Time
+	StaleThreshold        time.Duration
+	StartStaggerSpread    time.Duration
+	StartStaggerThreshold int
 }
 
 func (c *PeriodicJobEnqueuerConfig) mustValidate() *PeriodicJobEnqueuerConfig {
@@ -120,12 +126,13 @@ type PeriodicJobEnqueuer struct {
 	Config      *PeriodicJobEnqueuerConfig
 	TestSignals PeriodicJobEnqueuerTestSignals
 
-	exec               riverdriver.Executor
-	mu                 sync.RWMutex
-	nextHandle         rivertype.PeriodicJobHandle
-	periodicJobIDs     map[string]rivertype.PeriodicJobHandle
-	periodicJobs       map[rivertype.PeriodicJobHandle]*PeriodicJob
-	recalculateNextRun chan struct{}
+	exec                riverdriver.Executor
+	durablePeriodicJobs map[string]*riverpilot.PeriodicJob
+	mu                  sync.RWMutex
+	nextHandle          rivertype.PeriodicJobHandle
+	periodicJobIDs      map[string]rivertype.PeriodicJobHandle
+	periodicJobs        map[rivertype.PeriodicJobHandle]*PeriodicJob
+	recalculateNextRun  chan struct{}
 }
 
 func NewPeriodicJobEnqueuer(archetype *baseservice.Archetype, config *PeriodicJobEnqueuerConfig, exec riverdriver.Executor) (*PeriodicJobEnqueuer, error) {
@@ -162,19 +169,25 @@ func NewPeriodicJobEnqueuer(archetype *baseservice.Archetype, config *PeriodicJo
 
 	svc := baseservice.Init(archetype, &PeriodicJobEnqueuer{
 		Config: (&PeriodicJobEnqueuerConfig{
-			AdvisoryLockPrefix: config.AdvisoryLockPrefix,
-			PluginLookupGlobal: pluginLookupGlobal,
-			Insert:             config.Insert,
-			PeriodicJobs:       config.PeriodicJobs,
-			Pilot:              pilot,
-			Schema:             config.Schema,
+			AdvisoryLockPrefix:         config.AdvisoryLockPrefix,
+			DurablePeriodicJobsEnabled: config.DurablePeriodicJobsEnabled,
+			Insert:                     config.Insert,
+			NextRunAtRatchetFunc:       config.NextRunAtRatchetFunc,
+			PeriodicJobs:               config.PeriodicJobs,
+			Pilot:                      pilot,
+			PluginLookupGlobal:         pluginLookupGlobal,
+			Schema:                     config.Schema,
+			StaleThreshold:             config.StaleThreshold,
+			StartStaggerSpread:         config.StartStaggerSpread,
+			StartStaggerThreshold:      config.StartStaggerThreshold,
 		}).mustValidate(),
 
-		exec:               exec,
-		nextHandle:         nextHandle,
-		periodicJobIDs:     periodicJobIDs,
-		periodicJobs:       periodicJobs,
-		recalculateNextRun: make(chan struct{}, 1),
+		exec:                exec,
+		durablePeriodicJobs: make(map[string]*riverpilot.PeriodicJob),
+		nextHandle:          nextHandle,
+		periodicJobIDs:      periodicJobIDs,
+		periodicJobs:        periodicJobs,
+		recalculateNextRun:  make(chan struct{}, 1),
 	})
 
 	return svc, nil
@@ -246,6 +259,9 @@ func (s *PeriodicJobEnqueuer) Clear() {
 	defer s.mu.Unlock()
 
 	s.periodicJobIDs = make(map[string]rivertype.PeriodicJobHandle)
+	if !s.Config.DurablePeriodicJobsEnabled {
+		clear(s.durablePeriodicJobs)
+	}
 
 	// `nextHandle` is _not_ reset so that even across multiple generations of
 	// jobs, handles aren't reused.
@@ -272,6 +288,9 @@ func (s *PeriodicJobEnqueuer) RemoveByID(id string) bool {
 	if handle, ok := s.periodicJobIDs[id]; ok {
 		delete(s.periodicJobIDs, id)
 		delete(s.periodicJobs, handle)
+		if !s.Config.DurablePeriodicJobsEnabled {
+			delete(s.durablePeriodicJobs, id)
+		}
 		return true
 	}
 
@@ -301,6 +320,9 @@ func (s *PeriodicJobEnqueuer) RemoveManyByID(ids []string) {
 		if handle, ok := s.periodicJobIDs[id]; ok {
 			delete(s.periodicJobIDs, id)
 			delete(s.periodicJobs, handle)
+			if !s.Config.DurablePeriodicJobsEnabled {
+				delete(s.durablePeriodicJobs, id)
+			}
 		}
 	}
 }
@@ -308,6 +330,9 @@ func (s *PeriodicJobEnqueuer) RemoveManyByID(ids []string) {
 func (s *PeriodicJobEnqueuer) removeJobLockFree(periodicJob *PeriodicJob, periodicJobHandle rivertype.PeriodicJobHandle) {
 	delete(s.periodicJobs, periodicJobHandle)
 	delete(s.periodicJobIDs, periodicJob.ID)
+	if !s.Config.DurablePeriodicJobsEnabled {
+		delete(s.durablePeriodicJobs, periodicJob.ID)
+	}
 }
 
 func (s *PeriodicJobEnqueuer) Start(ctx context.Context) error {
@@ -331,11 +356,17 @@ func (s *PeriodicJobEnqueuer) Start(ctx context.Context) error {
 			return err
 		}
 
+		s.mu.Lock()
+		if s.Config.DurablePeriodicJobsEnabled {
+			for _, periodicJob := range initialPeriodicJobs {
+				s.durablePeriodicJobs[periodicJob.ID] = periodicJob
+			}
+		}
+		s.mu.Unlock()
+
 		for _, hook := range s.Config.PluginLookupGlobal.ByKind(pluginlookup.PluginKindHookPeriodicJobsStart) {
 			if err := hook.(rivertype.HookPeriodicJobsStart).Start(ctx, &rivertype.HookPeriodicJobsStartParams{ //nolint:forcetypeassert
-				DurableJobs: sliceutil.Map(initialPeriodicJobs, func(job *riverpilot.PeriodicJob) *rivertype.DurablePeriodicJob {
-					return (*rivertype.DurablePeriodicJob)(job)
-				}),
+				DurableJobs: initialPeriodicJobs,
 			}); err != nil {
 				return err
 			}
@@ -375,49 +406,55 @@ func (s *PeriodicJobEnqueuer) Start(ctx context.Context) error {
 		default:
 		}
 
-		// Initial set of periodic job IDs mapped to next run at times fetched
-		// from a configured pilot. Not used in most cases.
-		initialPeriodicJobsMap := sliceutil.KeyBy(initialPeriodicJobs,
-			func(j *riverpilot.PeriodicJob) (string, time.Time) { return j.ID, j.NextRunAt })
-
 		var lastHandleSeen rivertype.PeriodicJobHandle = -1 // so handle 0 is considered
 
-		validateInsertRunOnStartAndScheduleNewlyAdded := func() {
-			s.mu.RLock()
-			defer s.mu.RUnlock()
-
+		validateInsertRunOnStartAndScheduleNewlyAdded := func() bool {
 			var (
 				insertParamsMany        []*rivertype.JobInsertParams
+				nextRunAtUpdates        = make(map[*PeriodicJob]time.Time)
 				now                     = s.Time.Now()
 				periodicJobUpsertParams = &riverpilot.PeriodicJobUpsertManyParams{Schema: s.Config.Schema}
 			)
+
+			s.mu.RLock()
 
 			// Handle periodic jobs in sorted order so we can correctly account
 			// for the most recently added one that we've seen.
 			sortedPeriodicJobHandles := maputil.Keys(s.periodicJobs)
 			slices.Sort(sortedPeriodicJobHandles)
+			lastHandleInBatch := lastHandleSeen
 
 			for _, handle := range sortedPeriodicJobHandles {
 				if handle <= lastHandleSeen {
 					continue
 				}
 
-				lastHandleSeen = handle
+				lastHandleInBatch = handle
 
 				periodicJob := s.periodicJobs[handle].mustValidate()
 
-				if nextRunAt, ok := initialPeriodicJobsMap[periodicJob.ID]; periodicJob.ID != "" && ok {
-					periodicJob.nextRunAt = nextRunAt
-					delete(initialPeriodicJobsMap, periodicJob.ID)
-				} else {
-					periodicJob.nextRunAt = periodicJob.ScheduleFunc(now)
+				var (
+					nextRunAt         time.Time
+					restoredNextRunAt bool
+				)
+				if s.Config.DurablePeriodicJobsEnabled && periodicJob.ID != "" {
+					if durablePeriodicJob, ok := s.durablePeriodicJobs[periodicJob.ID]; ok {
+						nextRunAt = durablePeriodicJob.NextRunAt
+						restoredNextRunAt = true
+					}
 				}
+				// A durable cursor only preserves a future run. Once it is due,
+				// discard missed ticks and rebase the schedule from now.
+				if !restoredNextRunAt || !nextRunAt.After(now) {
+					nextRunAt = periodicJob.ScheduleFunc(now)
+				}
+				nextRunAtUpdates[periodicJob] = nextRunAt
 
 				if periodicJob.ID != "" {
 					periodicJobUpsertParams.Jobs = append(periodicJobUpsertParams.Jobs, &riverpilot.PeriodicJobUpsertParams{
 						ID:        periodicJob.ID,
-						NextRunAt: periodicJob.nextRunAt,
-						UpdatedAt: s.Time.Now(),
+						NextRunAt: nextRunAt,
+						UpdatedAt: now,
 					})
 				}
 
@@ -429,26 +466,43 @@ func (s *PeriodicJobEnqueuer) Start(ctx context.Context) error {
 					insertParamsMany = append(insertParamsMany, insertParams)
 				}
 			}
+			s.mu.RUnlock()
 
-			s.insertBatch(ctx, insertParamsMany, periodicJobUpsertParams)
+			persistedPeriodicJobs, succeeded := s.insertBatch(ctx, insertParamsMany, periodicJobUpsertParams)
+			if !succeeded {
+				return false
+			}
+
+			s.applyNextRunAtUpdates(nextRunAtUpdates, persistedPeriodicJobs, now)
+
+			lastHandleSeen = lastHandleInBatch
 
 			if len(insertParamsMany) > 0 {
 				s.Logger.DebugContext(ctx, s.Name+": Inserted RunOnStart jobs", "num_jobs", len(insertParamsMany))
 			}
+
+			return true
 		}
 
 		// Run any jobs that need to run on start and calculate initial runs.
-		validateInsertRunOnStartAndScheduleNewlyAdded()
+		initialSchedulingSucceeded := validateInsertRunOnStartAndScheduleNewlyAdded()
 
 		s.TestSignals.EnteredLoop.Signal(struct{}{})
 
-		timerUntilNextRun := time.NewTimer(s.timeUntilNextRun())
+		timeUntilNextRun := s.timeUntilNextRun()
+		if !initialSchedulingSucceeded {
+			timeUntilNextRun = periodicJobEnqueuerRetryInterval
+		}
+		timerUntilNextRun := time.NewTimer(timeUntilNextRun)
 
 		for {
+			batchSucceeded := true
+
 			select {
 			case <-timerUntilNextRun.C:
 				var (
 					insertParamsMany        []*rivertype.JobInsertParams
+					nextRunAtUpdates        = make(map[*PeriodicJob]time.Time)
 					periodicJobUpsertParams = &riverpilot.PeriodicJobUpsertManyParams{Schema: s.Config.Schema}
 				)
 
@@ -459,36 +513,37 @@ func (s *PeriodicJobEnqueuer) Start(ctx context.Context) error {
 				// this exact moment or ready in the very near future.
 				nowWithMargin := now.Add(100 * time.Millisecond)
 
-				func() {
-					s.mu.RLock()
-					defer s.mu.RUnlock()
+				s.mu.RLock()
 
-					for _, periodicJob := range s.periodicJobs {
-						if periodicJob.nextRunAt.IsZero() || !periodicJob.nextRunAt.Before(nowWithMargin) {
-							continue
-						}
-
-						if insertParams, ok := s.insertParamsFromConstructor(ctx, periodicJob.ID, periodicJob.ConstructorFunc, periodicJob.nextRunAt); ok {
-							insertParamsMany = append(insertParamsMany, insertParams)
-						}
-
-						// Although we may have inserted a new job a little
-						// preemptively due to the margin applied above, try to stay
-						// as true as possible to the original schedule by using the
-						// original run time when calculating the next one.
-						periodicJob.nextRunAt = periodicJob.ScheduleFunc(periodicJob.nextRunAt)
-
-						if periodicJob.ID != "" {
-							periodicJobUpsertParams.Jobs = append(periodicJobUpsertParams.Jobs, &riverpilot.PeriodicJobUpsertParams{
-								ID:        periodicJob.ID,
-								NextRunAt: periodicJob.nextRunAt,
-								UpdatedAt: s.Time.Now(),
-							})
-						}
+				for _, periodicJob := range s.periodicJobs {
+					if periodicJob.nextRunAt.IsZero() || !periodicJob.nextRunAt.Before(nowWithMargin) {
+						continue
 					}
-				}()
+					if insertParams, ok := s.insertParamsFromConstructor(ctx, periodicJob.ID, periodicJob.ConstructorFunc, periodicJob.nextRunAt); ok {
+						insertParamsMany = append(insertParamsMany, insertParams)
+					}
 
-				s.insertBatch(ctx, insertParamsMany, periodicJobUpsertParams)
+					// Although we may insert a new job a little preemptively due
+					// to the margin applied above, stay as true as possible to the
+					// original schedule by calculating from the original run time.
+					nextRunAt := periodicJob.ScheduleFunc(periodicJob.nextRunAt)
+					nextRunAtUpdates[periodicJob] = nextRunAt
+
+					if periodicJob.ID != "" {
+						periodicJobUpsertParams.Jobs = append(periodicJobUpsertParams.Jobs, &riverpilot.PeriodicJobUpsertParams{
+							ID:        periodicJob.ID,
+							NextRunAt: nextRunAt,
+							UpdatedAt: now,
+						})
+					}
+				}
+				s.mu.RUnlock()
+
+				persistedPeriodicJobs, succeeded := s.insertBatch(ctx, insertParamsMany, periodicJobUpsertParams)
+				batchSucceeded = succeeded
+				if batchSucceeded {
+					s.applyNextRunAtUpdates(nextRunAtUpdates, persistedPeriodicJobs, now)
+				}
 
 			case <-s.recalculateNextRun:
 				if !timerUntilNextRun.Stop() {
@@ -507,20 +562,56 @@ func (s *PeriodicJobEnqueuer) Start(ctx context.Context) error {
 
 			// Insert any RunOnStart initial runs for new jobs that've been
 			// added since the last run loop.
-			validateInsertRunOnStartAndScheduleNewlyAdded()
+			newSchedulingSucceeded := validateInsertRunOnStartAndScheduleNewlyAdded()
 
 			// Reset the timer after the insert loop has finished so it's
 			// paused during work. Makes its firing more deterministic.
-			timerUntilNextRun.Reset(s.timeUntilNextRun())
+			timeUntilNextRun := s.timeUntilNextRun()
+			if !batchSucceeded || !newSchedulingSucceeded {
+				timeUntilNextRun = periodicJobEnqueuerRetryInterval
+			}
+			timerUntilNextRun.Reset(timeUntilNextRun)
 		}
 	}()
 
 	return nil
 }
 
-func (s *PeriodicJobEnqueuer) insertBatch(ctx context.Context, insertParamsMany []*rivertype.JobInsertParams, periodicJobUpsertParams *riverpilot.PeriodicJobUpsertManyParams) {
+func (s *PeriodicJobEnqueuer) applyNextRunAtUpdates(nextRunAtUpdates map[*PeriodicJob]time.Time, persistedPeriodicJobs []*riverpilot.PeriodicJob, now time.Time) {
+	persistedPeriodicJobsByID := sliceutil.KeyBy(persistedPeriodicJobs, func(periodicJob *riverpilot.PeriodicJob) (string, *riverpilot.PeriodicJob) {
+		return periodicJob.ID, periodicJob
+	})
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for periodicJob, candidateNextRunAt := range nextRunAtUpdates {
+		persistedPeriodicJob, wasPersisted := persistedPeriodicJobsByID[periodicJob.ID]
+		if wasPersisted {
+			periodicJob.nextRunAt = persistedPeriodicJob.NextRunAt
+		} else {
+			periodicJob.nextRunAt = candidateNextRunAt
+		}
+
+		if !s.Config.DurablePeriodicJobsEnabled || periodicJob.ID == "" {
+			continue
+		}
+
+		if wasPersisted {
+			s.durablePeriodicJobs[periodicJob.ID] = persistedPeriodicJob
+		} else {
+			s.durablePeriodicJobs[periodicJob.ID] = &riverpilot.PeriodicJob{
+				ID:        periodicJob.ID,
+				NextRunAt: candidateNextRunAt,
+				UpdatedAt: now,
+			}
+		}
+	}
+}
+
+func (s *PeriodicJobEnqueuer) insertBatch(ctx context.Context, insertParamsMany []*rivertype.JobInsertParams, periodicJobUpsertParams *riverpilot.PeriodicJobUpsertManyParams) ([]*riverpilot.PeriodicJob, bool) {
 	if len(insertParamsMany) < 1 && len(periodicJobUpsertParams.Jobs) < 1 {
-		return
+		return nil, true
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, riversharedmaintenance.TimeoutDefault)
@@ -529,7 +620,7 @@ func (s *PeriodicJobEnqueuer) insertBatch(ctx context.Context, insertParamsMany 
 	tx, err := s.exec.Begin(ctx)
 	if err != nil {
 		s.Logger.ErrorContext(ctx, s.Name+": Error starting transaction", "error", err.Error())
-		return
+		return nil, false
 	}
 	defer tx.Rollback(ctx)
 
@@ -537,21 +628,22 @@ func (s *PeriodicJobEnqueuer) insertBatch(ctx context.Context, insertParamsMany 
 		if _, err := s.Config.Insert(ctx, tx, insertParamsMany); err != nil {
 			s.Logger.ErrorContext(ctx, s.Name+": Error inserting periodic jobs",
 				"error", err.Error(), "num_jobs", len(insertParamsMany))
-			return
+			return nil, false
 		}
 	}
 
+	var persistedPeriodicJobs []*riverpilot.PeriodicJob
 	if len(periodicJobUpsertParams.Jobs) > 0 {
-		if _, err = s.Config.Pilot.PeriodicJobUpsertMany(ctx, tx, periodicJobUpsertParams); err != nil {
+		if persistedPeriodicJobs, err = s.Config.Pilot.PeriodicJobUpsertMany(ctx, tx, periodicJobUpsertParams); err != nil {
 			s.Logger.ErrorContext(ctx, s.Name+": Error upserting periodic job next run times",
 				"error", err.Error(), "num_jobs", len(insertParamsMany), "num_next_run_at_upserts", len(periodicJobUpsertParams.Jobs))
-			return
+			return nil, false
 		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
 		s.Logger.ErrorContext(ctx, s.Name+": Error committing transaction", "error", err.Error())
-		return
+		return nil, false
 	}
 
 	if len(insertParamsMany) > 0 {
@@ -560,6 +652,8 @@ func (s *PeriodicJobEnqueuer) insertBatch(ctx context.Context, insertParamsMany 
 	if len(periodicJobUpsertParams.Jobs) > 0 {
 		s.TestSignals.PeriodicJobUpserted.Signal(struct{}{})
 	}
+
+	return persistedPeriodicJobs, true
 }
 
 func (s *PeriodicJobEnqueuer) insertParamsFromConstructor(ctx context.Context, periodicJobID string, constructorFunc func() (*rivertype.JobInsertParams, error), scheduledAt time.Time) (*rivertype.JobInsertParams, bool) {
@@ -609,22 +703,40 @@ func (s *PeriodicJobEnqueuer) periodicJobKeepAliveAndReapPeriodically(ctx contex
 				return
 
 			case <-ticker.C:
-				func() {
-					s.mu.RLock()
-					defer s.mu.RUnlock()
+				s.mu.RLock()
+				periodicJobIDs := maputil.Keys(s.periodicJobIDs)
+				s.mu.RUnlock()
 
-					if len(s.periodicJobIDs) > 0 {
-						if _, err := s.Config.Pilot.PeriodicJobKeepAliveAndReap(ctx, s.exec, &riverpilot.PeriodicJobKeepAliveAndReapParams{
-							ID:     maputil.Keys(s.periodicJobIDs),
-							Schema: s.Config.Schema,
-						}); err != nil {
-							s.Logger.ErrorContext(ctx, s.Name+": Error executing periodic job keep alive and reap", "error", err.Error())
-							return
-						}
+				if len(periodicJobIDs) > 0 || s.Config.DurablePeriodicJobsEnabled {
+					now := s.Time.Now()
+					periodicJobs, err := s.Config.Pilot.PeriodicJobKeepAliveAndReap(ctx, s.exec, &riverpilot.PeriodicJobKeepAliveAndReapParams{
+						ID:                    periodicJobIDs,
+						Schema:                s.Config.Schema,
+						StaleUpdatedAtHorizon: now.Add(-s.Config.StaleThreshold),
+						UpdatedAt:             now,
+					})
+					if err != nil {
+						s.Logger.ErrorContext(ctx, s.Name+": Error executing periodic job keep alive and reap", "error", err.Error())
+						continue
 					}
 
-					s.TestSignals.PeriodicJobKeepAliveAndReap.Signal(struct{}{})
-				}()
+					keptIDs := make(map[string]struct{}, len(periodicJobIDs))
+					for _, id := range periodicJobIDs {
+						keptIDs[id] = struct{}{}
+					}
+
+					if s.Config.DurablePeriodicJobsEnabled {
+						s.mu.Lock()
+						for _, periodicJob := range periodicJobs {
+							if _, ok := keptIDs[periodicJob.ID]; !ok {
+								delete(s.durablePeriodicJobs, periodicJob.ID)
+							}
+						}
+						s.mu.Unlock()
+					}
+				}
+
+				s.TestSignals.PeriodicJobKeepAliveAndReap.Signal(struct{}{})
 			}
 		}
 	}()
@@ -632,7 +744,10 @@ func (s *PeriodicJobEnqueuer) periodicJobKeepAliveAndReapPeriodically(ctx contex
 	return nil
 }
 
-const periodicJobEnqueuerVeryLongDuration = 24 * time.Hour
+const (
+	periodicJobEnqueuerRetryInterval    = 1 * time.Second
+	periodicJobEnqueuerVeryLongDuration = 24 * time.Hour
+)
 
 func (s *PeriodicJobEnqueuer) timeUntilNextRun() time.Duration {
 	s.mu.RLock()

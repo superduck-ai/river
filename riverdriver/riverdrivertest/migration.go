@@ -58,7 +58,10 @@ func exerciseMigration[TTx any](ctx context.Context, t *testing.T,
 			t.Parallel()
 
 			driver, _ := driverWithSchema(ctx, t, nil)
-			expectedLatestTables := []string{"river_job", "river_leader", "river_queue", "river_notification"}
+			expectedLatestTables := []string{"river_job", "river_leader", "river_queue", "river_notification", "river_periodic_job"}
+			if driver.DatabaseName() == riverdriver.DatabaseNameSQLite {
+				expectedLatestTables = []string{"river_job", "river_leader", "river_queue", "river_notification"}
+			}
 
 			require.Empty(t, driver.GetMigrationTruncateTables(riverdriver.MigrationLineMain, 1))
 			require.Equal(t, []string{"river_job", "river_leader"},
@@ -71,8 +74,10 @@ func exerciseMigration[TTx any](ctx context.Context, t *testing.T,
 				driver.GetMigrationTruncateTables(riverdriver.MigrationLineMain, 5))
 			require.Equal(t, []string{"river_job", "river_leader", "river_queue", "river_client", "river_client_queue"},
 				driver.GetMigrationTruncateTables(riverdriver.MigrationLineMain, 6))
-			require.Equal(t, expectedLatestTables,
+			require.Equal(t, []string{"river_job", "river_leader", "river_queue", "river_notification"},
 				driver.GetMigrationTruncateTables(riverdriver.MigrationLineMain, 7))
+			require.Equal(t, expectedLatestTables,
+				driver.GetMigrationTruncateTables(riverdriver.MigrationLineMain, 8))
 			require.Equal(t, expectedLatestTables,
 				driver.GetMigrationTruncateTables(riverdriver.MigrationLineMain, 0))
 		})
@@ -169,6 +174,85 @@ func exerciseMigration[TTx any](ctx context.Context, t *testing.T,
 		job, err = exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: job.ID, Schema: schema})
 		require.NoError(t, err)
 		require.NotZero(t, job.ID)
+	})
+
+	t.Run("MigrateUpFromVersionSevenHandlesPeriodicJobTable", func(t *testing.T) {
+		t.Parallel()
+
+		driver, schema := driverWithSchema(ctx, t, &riverdbtest.TestSchemaOpts{
+			DisableReuse: true,
+			LineTargetVersions: map[string]int{
+				riverdriver.MigrationLineMain: 7,
+			},
+		})
+		exec := driver.GetExecutor()
+
+		exists, err := exec.TableExists(ctx, &riverdriver.TableExistsParams{Schema: schema, Table: "river_periodic_job"})
+		require.NoError(t, err)
+		require.False(t, exists)
+
+		migrator, err := rivermigrate.New(driver, &rivermigrate.Config{
+			Line:   riverdriver.MigrationLineMain,
+			Logger: riversharedtest.Logger(t),
+			Schema: schema,
+		})
+		require.NoError(t, err)
+
+		_, err = migrator.Migrate(ctx, rivermigrate.DirectionUp, nil)
+		require.NoError(t, err)
+
+		exists, err = exec.TableExists(ctx, &riverdriver.TableExistsParams{Schema: schema, Table: "river_periodic_job"})
+		require.NoError(t, err)
+		if driver.DatabaseName() == riverdriver.DatabaseNameSQLite {
+			require.False(t, exists)
+
+			_, err = migrator.Migrate(ctx, rivermigrate.DirectionDown, &rivermigrate.MigrateOpts{TargetVersion: 7})
+			require.NoError(t, err)
+			return
+		}
+		require.True(t, exists)
+
+		for _, column := range []string{
+			"created_at",
+			"id",
+			"next_run_at",
+			"updated_at",
+		} {
+			exists, err := exec.ColumnExists(ctx, &riverdriver.ColumnExistsParams{
+				Column: column,
+				Schema: schema,
+				Table:  "river_periodic_job",
+			})
+			require.NoError(t, err)
+			require.True(t, exists, "expected column %q to exist", column)
+		}
+
+		indexes, err := exec.IndexesExist(ctx, &riverdriver.IndexesExistParams{
+			IndexNames: []string{
+				"river_periodic_job_next_run_at_idx",
+				"river_periodic_job_updated_at_idx",
+			},
+			Schema: schema,
+		})
+		require.NoError(t, err)
+		for index, exists := range indexes {
+			require.True(t, exists, "expected index %q to exist", index)
+		}
+
+		require.Error(t, exec.Exec(ctx, fmt.Sprintf(
+			"INSERT INTO %s.river_periodic_job (id, next_run_at) VALUES ('', CURRENT_TIMESTAMP)", schema)))
+		require.Error(t, exec.Exec(ctx, fmt.Sprintf(
+			"INSERT INTO %s.river_periodic_job (id, next_run_at) VALUES ('%s', CURRENT_TIMESTAMP)", schema, strings.Repeat("a", 512))))
+
+		_, err = migrator.Migrate(ctx, rivermigrate.DirectionUp, nil)
+		require.NoError(t, err)
+
+		_, err = migrator.Migrate(ctx, rivermigrate.DirectionDown, &rivermigrate.MigrateOpts{TargetVersion: 7})
+		require.NoError(t, err)
+
+		exists, err = exec.TableExists(ctx, &riverdriver.TableExistsParams{Schema: schema, Table: "river_periodic_job"})
+		require.NoError(t, err)
+		require.False(t, exists)
 	})
 
 	t.Run("MigrateUpFromVersionSixWithQueueData", func(t *testing.T) {
