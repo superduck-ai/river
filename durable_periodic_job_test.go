@@ -2,6 +2,7 @@ package river
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -40,6 +41,63 @@ func TestClient_DurablePeriodicJob(t *testing.T) {
 		require.NoError(t, err)
 		return &testBundle{client: client, driver: driver, schema: schema}
 	}
+
+	t.Run("AllFieldsRoundTripAndUpsertReplacesSpecification", func(t *testing.T) {
+		t.Parallel()
+
+		bundle := setup(t, true)
+		firstRunAt := time.Now().UTC().Add(time.Hour).Truncate(time.Microsecond)
+		inserted, err := bundle.client.DurablePeriodicJobUpsert(ctx, &DurablePeriodicJobUpsertOpts{
+			Args:        []byte(`{"name":"first"}`),
+			ID:          "all_fields",
+			Kind:        "first_kind",
+			MaxAttempts: 17,
+			Priority:    4,
+			Queue:       "durable_queue",
+			Schedule: &DurablePeriodicJobSchedule{
+				CronExpression: "15 * * * *",
+				CronTimezone:   "Asia/Kathmandu",
+				NextRunAt:      firstRunAt,
+			},
+			Tags: []string{"alpha", "beta"},
+		})
+		require.NoError(t, err)
+		require.JSONEq(t, `{"name":"first"}`, string(inserted.Args))
+		require.NotNil(t, inserted.CronExpression)
+		require.Equal(t, "15 * * * *", *inserted.CronExpression)
+		require.Equal(t, "Asia/Kathmandu", inserted.CronTimezone)
+		require.Equal(t, "first_kind", inserted.Kind)
+		require.Equal(t, 17, inserted.MaxAttempts)
+		require.Equal(t, firstRunAt, inserted.NextRunAt)
+		require.Nil(t, inserted.PausedAt)
+		require.Equal(t, 4, inserted.Priority)
+		require.Equal(t, "durable_queue", inserted.Queue)
+		require.Equal(t, []string{"alpha", "beta"}, inserted.Tags)
+
+		secondRunAt := firstRunAt.Add(time.Hour)
+		updated, err := bundle.client.DurablePeriodicJobUpsert(ctx, &DurablePeriodicJobUpsertOpts{
+			Args:   []byte(`{"name":"second"}`),
+			ID:     inserted.ID,
+			Kind:   "second_kind",
+			Paused: true,
+			Schedule: &DurablePeriodicJobSchedule{
+				NextRunAt: secondRunAt,
+			},
+		})
+		require.NoError(t, err)
+		require.Equal(t, inserted.CreatedAt, updated.CreatedAt)
+		require.True(t, updated.UpdatedAt.Equal(inserted.UpdatedAt) || updated.UpdatedAt.After(inserted.UpdatedAt))
+		require.JSONEq(t, `{"name":"second"}`, string(updated.Args))
+		require.Nil(t, updated.CronExpression)
+		require.Equal(t, "UTC", updated.CronTimezone)
+		require.Equal(t, "second_kind", updated.Kind)
+		require.Equal(t, MaxAttemptsDefault, updated.MaxAttempts)
+		require.Equal(t, secondRunAt, updated.NextRunAt)
+		require.NotNil(t, updated.PausedAt)
+		require.Equal(t, PriorityDefault, updated.Priority)
+		require.Equal(t, QueueDefault, updated.Queue)
+		require.Empty(t, updated.Tags)
+	})
 
 	t.Run("CRUDAndDefaults", func(t *testing.T) {
 		t.Parallel()
@@ -97,8 +155,51 @@ func TestClient_DurablePeriodicJob(t *testing.T) {
 		t.Parallel()
 
 		bundle := setup(t, false)
-		_, err := bundle.client.DurablePeriodicJobList(ctx, nil)
+		_, err := bundle.client.DurablePeriodicJobDelete(ctx, "disabled")
 		require.ErrorIs(t, err, ErrDurablePeriodicJobsDisabled)
+		_, err = bundle.client.DurablePeriodicJobDeleteTx(ctx, nil, "disabled")
+		require.ErrorIs(t, err, ErrDurablePeriodicJobsDisabled)
+		_, err = bundle.client.DurablePeriodicJobGet(ctx, "disabled")
+		require.ErrorIs(t, err, ErrDurablePeriodicJobsDisabled)
+		_, err = bundle.client.DurablePeriodicJobGetTx(ctx, nil, "disabled")
+		require.ErrorIs(t, err, ErrDurablePeriodicJobsDisabled)
+		_, err = bundle.client.DurablePeriodicJobList(ctx, nil)
+		require.ErrorIs(t, err, ErrDurablePeriodicJobsDisabled)
+		_, err = bundle.client.DurablePeriodicJobListTx(ctx, nil, nil)
+		require.ErrorIs(t, err, ErrDurablePeriodicJobsDisabled)
+		_, err = bundle.client.DurablePeriodicJobUpsert(ctx, nil)
+		require.ErrorIs(t, err, ErrDurablePeriodicJobsDisabled)
+		_, err = bundle.client.DurablePeriodicJobUpsertTx(ctx, nil, nil)
+		require.ErrorIs(t, err, ErrDurablePeriodicJobsDisabled)
+
+		var nilClient *Client[pgx.Tx]
+		_, err = nilClient.DurablePeriodicJobList(ctx, nil)
+		require.ErrorIs(t, err, ErrDurablePeriodicJobsDisabled)
+	})
+
+	t.Run("ListMaxOrderingAndValidation", func(t *testing.T) {
+		t.Parallel()
+
+		bundle := setup(t, true)
+		for _, id := range []string{"list_c", "list_a", "list_b"} {
+			_, err := bundle.client.DurablePeriodicJobUpsert(ctx, &DurablePeriodicJobUpsertOpts{
+				ID:       id,
+				Kind:     "list_kind",
+				Paused:   id == "list_b",
+				Schedule: &DurablePeriodicJobSchedule{NextRunAt: time.Now().UTC().Add(time.Hour)},
+			})
+			require.NoError(t, err)
+		}
+
+		listed, err := bundle.client.DurablePeriodicJobList(ctx, &DurablePeriodicJobListOpts{Max: 2})
+		require.NoError(t, err)
+		require.Len(t, listed, 2)
+		require.Equal(t, "list_a", listed[0].ID)
+		require.Equal(t, "list_b", listed[1].ID)
+		require.NotNil(t, listed[1].PausedAt)
+
+		_, err = bundle.client.DurablePeriodicJobList(ctx, &DurablePeriodicJobListOpts{Max: -1})
+		require.EqualError(t, err, "DurablePeriodicJobListOpts.Max cannot be negative")
 	})
 
 	t.Run("MutationsNotify", func(t *testing.T) {
@@ -130,12 +231,16 @@ func TestClient_DurablePeriodicJob(t *testing.T) {
 			require.ErrorIs(t, err, context.DeadlineExceeded)
 		}
 
+		_, err := bundle.client.DurablePeriodicJobDelete(ctx, "does_not_exist")
+		require.ErrorIs(t, err, rivertype.ErrNotFound)
+		requireNoNotification()
+
 		opts := &DurablePeriodicJobUpsertOpts{
 			ID:       "durable_notify",
 			Kind:     "durable_kind",
 			Schedule: &DurablePeriodicJobSchedule{NextRunAt: time.Now().UTC().Add(time.Hour)},
 		}
-		_, err := bundle.client.DurablePeriodicJobUpsert(ctx, opts)
+		_, err = bundle.client.DurablePeriodicJobUpsert(ctx, opts)
 		require.NoError(t, err)
 		waitForNotification()
 
@@ -165,6 +270,71 @@ func TestClient_DurablePeriodicJob(t *testing.T) {
 		requireNoNotification()
 	})
 
+	t.Run("NoDatabasePool", func(t *testing.T) {
+		t.Parallel()
+
+		client, err := NewClient(riverpgxv5.New(nil), &Config{
+			DurablePeriodicJobs: DurablePeriodicJobsConfig{Enabled: true},
+		})
+		require.NoError(t, err)
+		_, err = client.DurablePeriodicJobDelete(ctx, "no_pool")
+		require.ErrorIs(t, err, errNoDriverDBPool)
+		_, err = client.DurablePeriodicJobGet(ctx, "no_pool")
+		require.ErrorIs(t, err, errNoDriverDBPool)
+		_, err = client.DurablePeriodicJobList(ctx, nil)
+		require.ErrorIs(t, err, errNoDriverDBPool)
+		_, err = client.DurablePeriodicJobUpsert(ctx, &DurablePeriodicJobUpsertOpts{})
+		require.ErrorIs(t, err, errNoDriverDBPool)
+	})
+
+	t.Run("NotFound", func(t *testing.T) {
+		t.Parallel()
+
+		bundle := setup(t, true)
+		_, err := bundle.client.DurablePeriodicJobDelete(ctx, "not_found")
+		require.ErrorIs(t, err, rivertype.ErrNotFound)
+		_, err = bundle.client.DurablePeriodicJobGet(ctx, "not_found")
+		require.ErrorIs(t, err, rivertype.ErrNotFound)
+	})
+
+	t.Run("TransactionCommitAndRollbackVisibility", func(t *testing.T) {
+		t.Parallel()
+
+		bundle := setup(t, true)
+		dbPool := riversharedtest.DBPool(ctx, t)
+		tx, err := dbPool.Begin(ctx)
+		require.NoError(t, err)
+		inserted, err := bundle.client.DurablePeriodicJobUpsertTx(ctx, tx, &DurablePeriodicJobUpsertOpts{
+			ID:       "tx_visibility",
+			Kind:     "tx_kind",
+			Schedule: &DurablePeriodicJobSchedule{NextRunAt: time.Now().UTC().Add(time.Hour)},
+		})
+		require.NoError(t, err)
+
+		fetchedInTx, err := bundle.client.DurablePeriodicJobGetTx(ctx, tx, inserted.ID)
+		require.NoError(t, err)
+		require.Equal(t, inserted.ID, fetchedInTx.ID)
+		_, err = bundle.client.DurablePeriodicJobGet(ctx, inserted.ID)
+		require.ErrorIs(t, err, rivertype.ErrNotFound)
+		require.NoError(t, tx.Commit(ctx))
+
+		_, err = bundle.client.DurablePeriodicJobGet(ctx, inserted.ID)
+		require.NoError(t, err)
+
+		tx, err = dbPool.Begin(ctx)
+		require.NoError(t, err)
+		_, err = bundle.client.DurablePeriodicJobDeleteTx(ctx, tx, inserted.ID)
+		require.NoError(t, err)
+		_, err = bundle.client.DurablePeriodicJobGetTx(ctx, tx, inserted.ID)
+		require.ErrorIs(t, err, rivertype.ErrNotFound)
+		_, err = bundle.client.DurablePeriodicJobGet(ctx, inserted.ID)
+		require.NoError(t, err)
+		require.NoError(t, tx.Rollback(ctx))
+
+		_, err = bundle.client.DurablePeriodicJobGet(ctx, inserted.ID)
+		require.NoError(t, err)
+	})
+
 	t.Run("Validation", func(t *testing.T) {
 		t.Parallel()
 
@@ -173,14 +343,29 @@ func TestClient_DurablePeriodicJob(t *testing.T) {
 			name string
 			opts *DurablePeriodicJobUpsertOpts
 		}{
+			{name: "IDInvalidCharacters", opts: &DurablePeriodicJobUpsertOpts{ID: "invalid id", Kind: "valid", Schedule: &DurablePeriodicJobSchedule{NextRunAt: time.Now()}}},
+			{name: "IDTooLong", opts: &DurablePeriodicJobUpsertOpts{ID: strings.Repeat("a", 512), Kind: "valid", Schedule: &DurablePeriodicJobSchedule{NextRunAt: time.Now()}}},
 			{name: "ImpossibleCron", opts: &DurablePeriodicJobUpsertOpts{ID: "valid", Kind: "valid", Schedule: &DurablePeriodicJobSchedule{CronExpression: "0 0 31 2 *"}}},
 			{name: "InvalidArgs", opts: &DurablePeriodicJobUpsertOpts{Args: []byte("{"), ID: "valid", Kind: "valid", Schedule: &DurablePeriodicJobSchedule{NextRunAt: time.Now()}}},
 			{name: "InvalidCron", opts: &DurablePeriodicJobUpsertOpts{ID: "valid", Kind: "valid", Schedule: &DurablePeriodicJobSchedule{CronExpression: "bad cron"}}},
+			{name: "InvalidCronFieldCount", opts: &DurablePeriodicJobUpsertOpts{ID: "valid", Kind: "valid", Schedule: &DurablePeriodicJobSchedule{CronExpression: "* * * * * *"}}},
+			{name: "InvalidCronRange", opts: &DurablePeriodicJobUpsertOpts{ID: "valid", Kind: "valid", Schedule: &DurablePeriodicJobSchedule{CronExpression: "61 * * * *"}}},
+			{name: "InvalidCronStep", opts: &DurablePeriodicJobUpsertOpts{ID: "valid", Kind: "valid", Schedule: &DurablePeriodicJobSchedule{CronExpression: "*/0 * * * *"}}},
+			{name: "InvalidKindCharacters", opts: &DurablePeriodicJobUpsertOpts{ID: "valid", Kind: "invalid kind", Schedule: &DurablePeriodicJobSchedule{NextRunAt: time.Now()}}},
+			{name: "InvalidMaxAttempts", opts: &DurablePeriodicJobUpsertOpts{ID: "valid", Kind: "valid", MaxAttempts: -1, Schedule: &DurablePeriodicJobSchedule{NextRunAt: time.Now()}}},
+			{name: "InvalidPriorityHigh", opts: &DurablePeriodicJobUpsertOpts{ID: "valid", Kind: "valid", Priority: 5, Schedule: &DurablePeriodicJobSchedule{NextRunAt: time.Now()}}},
+			{name: "InvalidPriorityLow", opts: &DurablePeriodicJobUpsertOpts{ID: "valid", Kind: "valid", Priority: -1, Schedule: &DurablePeriodicJobSchedule{NextRunAt: time.Now()}}},
+			{name: "InvalidQueue", opts: &DurablePeriodicJobUpsertOpts{ID: "valid", Kind: "valid", Queue: "invalid queue", Schedule: &DurablePeriodicJobSchedule{NextRunAt: time.Now()}}},
+			{name: "InvalidTag", opts: &DurablePeriodicJobUpsertOpts{ID: "valid", Kind: "valid", Schedule: &DurablePeriodicJobSchedule{NextRunAt: time.Now()}, Tags: []string{"invalid tag"}}},
 			{name: "InvalidTimezone", opts: &DurablePeriodicJobUpsertOpts{ID: "valid", Kind: "valid", Schedule: &DurablePeriodicJobSchedule{CronExpression: "* * * * *", CronTimezone: "Mars/Olympus"}}},
+			{name: "KindTooLong", opts: &DurablePeriodicJobUpsertOpts{ID: "valid", Kind: strings.Repeat("a", 128), Schedule: &DurablePeriodicJobSchedule{NextRunAt: time.Now()}}},
 			{name: "MissingID", opts: &DurablePeriodicJobUpsertOpts{Kind: "valid", Schedule: &DurablePeriodicJobSchedule{NextRunAt: time.Now()}}},
 			{name: "MissingKind", opts: &DurablePeriodicJobUpsertOpts{ID: "valid", Schedule: &DurablePeriodicJobSchedule{NextRunAt: time.Now()}}},
 			{name: "MissingSchedule", opts: &DurablePeriodicJobUpsertOpts{ID: "valid", Kind: "valid"}},
 			{name: "MissingOneShotTime", opts: &DurablePeriodicJobUpsertOpts{ID: "valid", Kind: "valid", Schedule: &DurablePeriodicJobSchedule{}}},
+			{name: "NilOpts", opts: nil},
+			{name: "QueueTooLong", opts: &DurablePeriodicJobUpsertOpts{ID: "valid", Kind: "valid", Queue: strings.Repeat("a", 128), Schedule: &DurablePeriodicJobSchedule{NextRunAt: time.Now()}}},
+			{name: "TagTooLong", opts: &DurablePeriodicJobUpsertOpts{ID: "valid", Kind: "valid", Schedule: &DurablePeriodicJobSchedule{NextRunAt: time.Now()}, Tags: []string{strings.Repeat("a", 256)}}},
 		}
 		for _, testCase := range testCases {
 			t.Run(testCase.name, func(t *testing.T) {

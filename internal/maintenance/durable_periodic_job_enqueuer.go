@@ -48,7 +48,8 @@ type DurablePeriodicJobEnqueuerConfig struct {
 
 	// JobArgsDecodeFunc restores persisted JSON to the concrete JobArgs type
 	// registered on this client. Its boolean result is false for kinds
-	// registered only on other cluster nodes.
+	// registered only on other cluster nodes. A decode error pauses that
+	// schedule without blocking other schedules in the batch.
 	JobArgsDecodeFunc func(kind string, encodedArgs []byte) (rivertype.JobArgs, bool, error)
 
 	// Notifier wakes the enqueuer when any cluster node changes a schedule. It
@@ -212,7 +213,12 @@ func (s *DurablePeriodicJobEnqueuer) runBatch(ctx context.Context) (*durablePeri
 				if s.Config.JobArgsDecodeFunc != nil {
 					decodedArgs, found, err := s.Config.JobArgsDecodeFunc(periodicJob.Kind, periodicJob.Args)
 					if err != nil {
-						return nil, fmt.Errorf("decode periodic job %q args: %w", periodicJob.ID, err)
+						commitParams.PauseIDs = append(commitParams.PauseIDs, periodicJob.ID)
+						res.invalidSchedules = append(res.invalidSchedules, durablePeriodicJobInvalidSchedule{
+							err: fmt.Errorf("decode args: %w", err),
+							id:  periodicJob.ID,
+						})
+						continue
 					}
 					if found {
 						args = decodedArgs

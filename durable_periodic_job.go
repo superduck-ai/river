@@ -41,6 +41,9 @@ type DurablePeriodicJobSchedule struct {
 // DurablePeriodicJobUpsertOpts describes a durable periodic job to insert or update.
 // Set Paused to true to pause it and false to make it active.
 type DurablePeriodicJobUpsertOpts struct {
+	// Args contains JSON-encoded job arguments. If the leader has the kind
+	// registered but cannot decode these arguments, the schedule is paused.
+	// Fix the arguments and upsert with Paused false to resume it.
 	Args        []byte
 	ID          string
 	Kind        string
