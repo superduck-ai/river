@@ -13,6 +13,26 @@ import (
 	"github.com/riverqueue/river/rivershared/util/testutil"
 )
 
+func TestDecodeJobArgs(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Pointer", func(t *testing.T) {
+		t.Parallel()
+
+		args, err := decodeJobArgs[*noOpArgs]([]byte(`{"name":"pointer"}`))
+		require.NoError(t, err)
+		require.Equal(t, &noOpArgs{Name: "pointer"}, args)
+	})
+
+	t.Run("Value", func(t *testing.T) {
+		t.Parallel()
+
+		args, err := decodeJobArgs[noOpArgs]([]byte(`{"name":"value"}`))
+		require.NoError(t, err)
+		require.Equal(t, noOpArgs{Name: "value"}, args)
+	})
+}
+
 func TestWork(t *testing.T) {
 	t.Parallel()
 
@@ -90,14 +110,14 @@ func TestWorkers_add(t *testing.T) {
 
 	workers := NewWorkers()
 
-	err := workers.add(noOpArgs{}, &workUnitFactoryWrapper[noOpArgs]{worker: &noOpWorker{}})
+	err := workers.add(noOpArgs{}, decodeJobArgs[noOpArgs], &workUnitFactoryWrapper[noOpArgs]{worker: &noOpWorker{}})
 	require.NoError(t, err)
 
 	// Different worker kind.
-	err = workers.add(configurableArgs{}, &workUnitFactoryWrapper[configurableArgs]{worker: &configurableWorker{}})
+	err = workers.add(configurableArgs{}, decodeJobArgs[configurableArgs], &workUnitFactoryWrapper[configurableArgs]{worker: &configurableWorker{}})
 	require.NoError(t, err)
 
-	err = workers.add(noOpArgs{}, &workUnitFactoryWrapper[noOpArgs]{worker: &noOpWorker{}})
+	err = workers.add(noOpArgs{}, decodeJobArgs[noOpArgs], &workUnitFactoryWrapper[noOpArgs]{worker: &noOpWorker{}})
 	require.EqualError(t, err, `worker for kind "noOp" is already registered`)
 }
 

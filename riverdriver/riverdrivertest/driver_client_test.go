@@ -275,6 +275,23 @@ func ExerciseClient[TTx any](ctx context.Context, t *testing.T,
 		return bundle.driver.UnwrapTx(execTx), execTx
 	}
 
+	t.Run("DurablePeriodicJobsSupport", func(t *testing.T) {
+		t.Parallel()
+
+		config, bundle := setupConfig(t)
+		config.DurablePeriodicJobs.Enabled = true
+
+		client, err := river.NewClient(bundle.driver, config)
+		if bundle.driver.DatabaseName() == riverdriver.DatabaseNameSQLite {
+			require.ErrorIs(t, err, river.ErrDurablePeriodicJobsUnsupported)
+			require.Nil(t, client)
+			return
+		}
+
+		require.NoError(t, err)
+		require.NotNil(t, client)
+	})
+
 	t.Run("StartInsertAndWork", func(t *testing.T) {
 		t.Parallel()
 

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -30,6 +31,67 @@ func TestInterpretError(t *testing.T) {
 	require.EqualError(t, interpretError(errors.New("an error")), "an error")
 	require.ErrorIs(t, interpretError(sql.ErrNoRows), rivertype.ErrNotFound)
 	require.NoError(t, interpretError(nil))
+}
+
+func TestMigrationMaxVersion(t *testing.T) {
+	t.Parallel()
+
+	migrations := fstest.MapFS{
+		"migration/main/001_initial.up.sql": {},
+		"migration/main/009_latest.up.sql":  {},
+		"migration/main/010_latest.up.sql":  {},
+	}
+
+	require.Equal(t, 10, migrationMaxVersion(migrations, riverdriver.MigrationLineMain))
+}
+
+func TestPeriodicJobsNotImplemented(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	exec := &Executor{}
+
+	t.Run("CommitDue", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := exec.PeriodicJobCommitDue(ctx, &riverdriver.PeriodicJobCommitDueParams{})
+		require.ErrorIs(t, err, riverdriver.ErrNotImplemented)
+	})
+
+	t.Run("Delete", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := exec.PeriodicJobDelete(ctx, &riverdriver.PeriodicJobDeleteParams{})
+		require.ErrorIs(t, err, riverdriver.ErrNotImplemented)
+	})
+
+	t.Run("GetByID", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := exec.PeriodicJobGetByID(ctx, &riverdriver.PeriodicJobGetByIDParams{})
+		require.ErrorIs(t, err, riverdriver.ErrNotImplemented)
+	})
+
+	t.Run("GetDue", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := exec.PeriodicJobGetDue(ctx, &riverdriver.PeriodicJobGetDueParams{})
+		require.ErrorIs(t, err, riverdriver.ErrNotImplemented)
+	})
+
+	t.Run("List", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := exec.PeriodicJobList(ctx, &riverdriver.PeriodicJobListParams{})
+		require.ErrorIs(t, err, riverdriver.ErrNotImplemented)
+	})
+
+	t.Run("Upsert", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := exec.PeriodicJobUpsert(ctx, &riverdriver.PeriodicJobUpsertParams{})
+		require.ErrorIs(t, err, riverdriver.ErrNotImplemented)
+	})
 }
 
 func TestTimeString(t *testing.T) {

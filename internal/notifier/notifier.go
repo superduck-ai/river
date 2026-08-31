@@ -25,15 +25,17 @@ import (
 type NotificationTopic string
 
 const (
-	NotificationTopicControl    NotificationTopic = "river_control"
-	NotificationTopicInsert     NotificationTopic = "river_insert"
-	NotificationTopicLeadership NotificationTopic = "river_leadership"
+	NotificationTopicControl     NotificationTopic = "river_control"
+	NotificationTopicInsert      NotificationTopic = "river_insert"
+	NotificationTopicLeadership  NotificationTopic = "river_leadership"
+	NotificationTopicPeriodicJob NotificationTopic = "river_periodic"
 )
 
 var notificationTopicAll = []NotificationTopic{ //nolint:gochecknoglobals
 	NotificationTopicControl,
 	NotificationTopicInsert,
 	NotificationTopicLeadership,
+	NotificationTopicPeriodicJob,
 }
 
 // NotificationTopicLongest is just the longest notification topic. This is used

@@ -18,8 +18,10 @@ Run the linter and try to autofix:
 
 ## Generate sqlc
 
-The project uses sqlc (`brew install sqlc`) to generate Go targets for Postgres
-queries. After changing an sqlc `.sql` file, generate Go with:
+The project uses sqlc v1.31.0 to generate Go targets for database queries.
+`make generate` and `make verify/sqlc` reject other versions so that generated
+files don't change only because a contributor has a different sqlc installed.
+After changing an sqlc `.sql` file, generate Go with:
 
     make generate
 

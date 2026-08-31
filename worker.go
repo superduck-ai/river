@@ -2,6 +2,7 @@ package river
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -117,7 +118,7 @@ func AddWorker[T JobArgs](workers *Workers, worker Worker[T]) {
 // are difficult/impossible to exercise otherwise, and its use should be
 // considered internal only.
 func AddWorkerArgs[T JobArgs](workers *Workers, jobArgs T, worker Worker[T]) {
-	if err := workers.add(jobArgs, &workUnitFactoryWrapper[T]{worker: worker}); err != nil {
+	if err := workers.add(jobArgs, decodeJobArgs[T], &workUnitFactoryWrapper[T]{worker: worker}); err != nil {
 		panic(err)
 	}
 }
@@ -132,7 +133,7 @@ func AddWorkerArgs[T JobArgs](workers *Workers, jobArgs T, worker Worker[T]) {
 //	river.AddWorkerSafely[SortArgs](workers, &SortWorker{}).
 func AddWorkerSafely[T JobArgs](workers *Workers, worker Worker[T]) error {
 	var jobArgs T
-	return workers.add(jobArgs, &workUnitFactoryWrapper[T]{worker: worker})
+	return workers.add(jobArgs, decodeJobArgs[T], &workUnitFactoryWrapper[T]{worker: worker})
 }
 
 // Workers is a list of available job workers. A Worker must be registered for
@@ -147,8 +148,9 @@ type Workers struct {
 // workerInfo bundles information about a registered worker for later lookup
 // in a Workers bundle.
 type workerInfo struct {
-	jobArgs         JobArgs
-	workUnitFactory workunit.WorkUnitFactory
+	jobArgs           JobArgs
+	jobArgsDecodeFunc func(encodedArgs []byte) (JobArgs, error)
+	workUnitFactory   workunit.WorkUnitFactory
 }
 
 // NewWorkers initializes a new registry of available job workers.
@@ -161,7 +163,7 @@ func NewWorkers() *Workers {
 	}
 }
 
-func (w Workers) add(jobArgs JobArgs, workUnitFactory workunit.WorkUnitFactory) error {
+func (w Workers) add(jobArgs JobArgs, jobArgsDecodeFunc func(encodedArgs []byte) (JobArgs, error), workUnitFactory workunit.WorkUnitFactory) error {
 	checkRegistered := func(kind string) error {
 		if _, ok := w.workersMap[kind]; ok {
 			return fmt.Errorf("worker for kind %q is already registered", kind)
@@ -170,8 +172,9 @@ func (w Workers) add(jobArgs JobArgs, workUnitFactory workunit.WorkUnitFactory) 
 	}
 
 	workerInfo := workerInfo{
-		jobArgs:         jobArgs,
-		workUnitFactory: workUnitFactory,
+		jobArgs:           jobArgs,
+		jobArgsDecodeFunc: jobArgsDecodeFunc,
+		workUnitFactory:   workUnitFactory,
 	}
 
 	kind := jobArgs.Kind()
@@ -191,6 +194,14 @@ func (w Workers) add(jobArgs JobArgs, workUnitFactory workunit.WorkUnitFactory) 
 	}
 
 	return nil
+}
+
+func decodeJobArgs[T JobArgs](encodedArgs []byte) (JobArgs, error) {
+	var args T
+	if err := json.Unmarshal(encodedArgs, &args); err != nil {
+		return nil, err
+	}
+	return args, nil
 }
 
 // workFunc implements JobArgs and is used to wrap a function given to WorkFunc.

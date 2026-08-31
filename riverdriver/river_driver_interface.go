@@ -290,6 +290,12 @@ type Executor interface {
 
 	NotifyMany(ctx context.Context, params *NotifyManyParams) error
 	PGAdvisoryXactLock(ctx context.Context, key int64) (*struct{}, error)
+	PeriodicJobCommitDue(ctx context.Context, params *PeriodicJobCommitDueParams) (*PeriodicJobCommitDueResult, error)
+	PeriodicJobDelete(ctx context.Context, params *PeriodicJobDeleteParams) (*rivertype.DurablePeriodicJob, error)
+	PeriodicJobGetByID(ctx context.Context, params *PeriodicJobGetByIDParams) (*rivertype.DurablePeriodicJob, error)
+	PeriodicJobGetDue(ctx context.Context, params *PeriodicJobGetDueParams) ([]*rivertype.DurablePeriodicJob, error)
+	PeriodicJobList(ctx context.Context, params *PeriodicJobListParams) ([]*rivertype.DurablePeriodicJob, error)
+	PeriodicJobUpsert(ctx context.Context, params *PeriodicJobUpsertParams) (*rivertype.DurablePeriodicJob, error)
 
 	QueueCreateOrSetUpdatedAt(ctx context.Context, params *QueueCreateOrSetUpdatedAtParams) (*rivertype.Queue, error)
 	QueueDeleteExpired(ctx context.Context, params *QueueDeleteExpiredParams) ([]string, error)
@@ -351,6 +357,69 @@ type Listener interface {
 type Notification struct {
 	Payload string
 	Topic   string
+}
+
+// PeriodicJobCommitDueParams contains the mutually exclusive durable periodic
+// job mutations to commit after their due jobs have been inserted.
+type PeriodicJobCommitDueParams struct {
+	DeleteIDs []string
+	PauseIDs  []string
+	Schema    string
+	UpdatedAt time.Time
+	Updates   []PeriodicJobCommitDueUpdate
+}
+
+// PeriodicJobCommitDueResult contains the number of rows affected by each
+// mutation in a PeriodicJobCommitDue operation.
+type PeriodicJobCommitDueResult struct {
+	NumDeleted int
+	NumPaused  int
+	NumUpdated int
+}
+
+// PeriodicJobCommitDueUpdate advances one recurring durable periodic job.
+type PeriodicJobCommitDueUpdate struct {
+	ID        string
+	NextRunAt time.Time
+}
+
+type PeriodicJobDeleteParams struct {
+	ID                string
+	NotificationTopic string
+	Schema            string
+}
+
+type PeriodicJobGetByIDParams struct {
+	ID     string
+	Schema string
+}
+
+type PeriodicJobGetDueParams struct {
+	Max    int
+	Now    time.Time
+	Schema string
+}
+
+type PeriodicJobListParams struct {
+	Max    int
+	Schema string
+}
+
+type PeriodicJobUpsertParams struct {
+	Args              []byte
+	CronExpression    *string
+	CronTimezone      string
+	ID                string
+	Kind              string
+	MaxAttempts       int
+	NextRunAt         time.Time
+	NotificationTopic string
+	Now               time.Time
+	Paused            bool
+	Priority          int
+	Queue             string
+	Schema            string
+	Tags              []string
 }
 
 type ColumnExistsParams struct {
@@ -963,8 +1032,10 @@ func MigrationLineMainTruncateTables(version int) []string {
 		return []string{"river_job", "river_leader", "river_queue"}
 	case 5, 6:
 		return []string{"river_job", "river_leader", "river_queue", "river_client", "river_client_queue"}
-	case 0, 7:
+	case 7:
 		return []string{"river_job", "river_leader", "river_queue", "river_notification"}
+	case 0, 8:
+		return []string{"river_job", "river_leader", "river_queue", "river_notification", "river_periodic_job"}
 	}
 
 	panic(fmt.Sprintf("unrecognized migration version: %d", version))

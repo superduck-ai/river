@@ -883,6 +883,86 @@ func (e *Executor) PGAdvisoryXactLock(ctx context.Context, key int64) (*struct{}
 	return &struct{}{}, interpretError(err)
 }
 
+func (e *Executor) PeriodicJobCommitDue(ctx context.Context, params *riverdriver.PeriodicJobCommitDueParams) (*riverdriver.PeriodicJobCommitDueResult, error) {
+	result, err := dbsqlc.New().PeriodicJobCommitDue(schemaTemplateParam(ctx, params.Schema), e.dbtx, &dbsqlc.PeriodicJobCommitDueParams{
+		DeleteIds:  params.DeleteIDs,
+		NextRunAts: sliceutil.Map(params.Updates, func(update riverdriver.PeriodicJobCommitDueUpdate) time.Time { return update.NextRunAt }),
+		PauseIds:   params.PauseIDs,
+		UpdatedAt:  params.UpdatedAt,
+		UpdateIds:  sliceutil.Map(params.Updates, func(update riverdriver.PeriodicJobCommitDueUpdate) string { return update.ID }),
+	})
+	if err != nil {
+		return nil, interpretError(err)
+	}
+	return &riverdriver.PeriodicJobCommitDueResult{
+		NumDeleted: int(result.NumDeleted),
+		NumPaused:  int(result.NumPaused),
+		NumUpdated: int(result.NumUpdated),
+	}, nil
+}
+
+func (e *Executor) PeriodicJobDelete(ctx context.Context, params *riverdriver.PeriodicJobDeleteParams) (*rivertype.DurablePeriodicJob, error) {
+	job, err := dbsqlc.New().PeriodicJobDelete(schemaTemplateParam(ctx, params.Schema), e.dbtx, &dbsqlc.PeriodicJobDeleteParams{
+		ID:                params.ID,
+		NotificationTopic: params.NotificationTopic,
+		Schema:            pgtype.Text{String: params.Schema, Valid: params.Schema != ""},
+	})
+	if err != nil {
+		return nil, interpretError(err)
+	}
+	return periodicJobFromInternal(job), nil
+}
+
+func (e *Executor) PeriodicJobGetByID(ctx context.Context, params *riverdriver.PeriodicJobGetByIDParams) (*rivertype.DurablePeriodicJob, error) {
+	job, err := dbsqlc.New().PeriodicJobGetByID(schemaTemplateParam(ctx, params.Schema), e.dbtx, params.ID)
+	if err != nil {
+		return nil, interpretError(err)
+	}
+	return periodicJobFromInternal(job), nil
+}
+
+func (e *Executor) PeriodicJobGetDue(ctx context.Context, params *riverdriver.PeriodicJobGetDueParams) ([]*rivertype.DurablePeriodicJob, error) {
+	jobs, err := dbsqlc.New().PeriodicJobGetDue(schemaTemplateParam(ctx, params.Schema), e.dbtx, &dbsqlc.PeriodicJobGetDueParams{
+		Max: int32(min(params.Max, math.MaxInt32)), //nolint:gosec
+		Now: params.Now,
+	})
+	if err != nil {
+		return nil, interpretError(err)
+	}
+	return sliceutil.Map(jobs, periodicJobFromInternal), nil
+}
+
+func (e *Executor) PeriodicJobList(ctx context.Context, params *riverdriver.PeriodicJobListParams) ([]*rivertype.DurablePeriodicJob, error) {
+	jobs, err := dbsqlc.New().PeriodicJobList(schemaTemplateParam(ctx, params.Schema), e.dbtx, int32(min(params.Max, math.MaxInt32))) //nolint:gosec
+	if err != nil {
+		return nil, interpretError(err)
+	}
+	return sliceutil.Map(jobs, periodicJobFromInternal), nil
+}
+
+func (e *Executor) PeriodicJobUpsert(ctx context.Context, params *riverdriver.PeriodicJobUpsertParams) (*rivertype.DurablePeriodicJob, error) {
+	job, err := dbsqlc.New().PeriodicJobUpsert(schemaTemplateParam(ctx, params.Schema), e.dbtx, &dbsqlc.PeriodicJobUpsertParams{
+		Args:              params.Args,
+		CronExpression:    pgtype.Text{String: ptrutil.ValOrDefault(params.CronExpression, ""), Valid: params.CronExpression != nil},
+		CronTimezone:      params.CronTimezone,
+		ID:                params.ID,
+		Kind:              params.Kind,
+		MaxAttempts:       int16(min(params.MaxAttempts, math.MaxInt16)), //nolint:gosec
+		NextRunAt:         params.NextRunAt,
+		NotificationTopic: params.NotificationTopic,
+		Now:               params.Now,
+		Schema:            pgtype.Text{String: params.Schema, Valid: params.Schema != ""},
+		Paused:            params.Paused,
+		Priority:          int16(params.Priority), //nolint:gosec
+		Queue:             params.Queue,
+		Tags:              params.Tags,
+	})
+	if err != nil {
+		return nil, interpretError(err)
+	}
+	return periodicJobFromInternal(job), nil
+}
+
 func (e *Executor) QueueCreateOrSetUpdatedAt(ctx context.Context, params *riverdriver.QueueCreateOrSetUpdatedAtParams) (*rivertype.Queue, error) {
 	queue, err := dbsqlc.New().QueueCreateOrSetUpdatedAt(schemaTemplateParam(ctx, params.Schema), e.dbtx, &dbsqlc.QueueCreateOrSetUpdatedAtParams{
 		Metadata:  params.Metadata,
@@ -1298,6 +1378,29 @@ func migrationFromInternal(internal *dbsqlc.RiverMigration) *riverdriver.Migrati
 		CreatedAt: internal.CreatedAt.UTC(),
 		Line:      internal.Line,
 		Version:   int(internal.Version),
+	}
+}
+
+func periodicJobFromInternal(internal *dbsqlc.RiverPeriodicJob) *rivertype.DurablePeriodicJob {
+	var cronExpression *string
+	if internal.CronExpression.Valid {
+		cronExpression = new(internal.CronExpression.String)
+	}
+
+	return &rivertype.DurablePeriodicJob{
+		Args:           internal.Args,
+		CreatedAt:      internal.CreatedAt.UTC(),
+		CronExpression: cronExpression,
+		CronTimezone:   internal.CronTimezone,
+		ID:             internal.ID,
+		Kind:           internal.Kind,
+		MaxAttempts:    int(internal.MaxAttempts),
+		NextRunAt:      internal.NextRunAt.UTC(),
+		PausedAt:       internal.PausedAt,
+		Priority:       int(internal.Priority),
+		Queue:          internal.Queue,
+		Tags:           internal.Tags,
+		UpdatedAt:      internal.UpdatedAt.UTC(),
 	}
 }
 

@@ -8841,6 +8841,30 @@ func Test_NewClient_Validations(t *testing.T) {
 			wantErr:    errors.New("CompletedJobRetentionPeriod cannot be less than zero"),
 		},
 		{
+			name:       "DurablePeriodicJobs PollInterval cannot be less than DurablePeriodicJobsPollIntervalMin",
+			configFunc: func(config *Config) { config.DurablePeriodicJobs.PollInterval = DurablePeriodicJobsPollIntervalMin - 1 },
+			wantErr:    errors.New("DurablePeriodicJobs.PollInterval must be at least 500ms"),
+		},
+		{
+			name:       "DurablePeriodicJobs PollInterval cannot be negative",
+			configFunc: func(config *Config) { config.DurablePeriodicJobs.PollInterval = -1 },
+			wantErr:    errors.New("DurablePeriodicJobs.PollInterval must be at least 500ms"),
+		},
+		{
+			name:       "DurablePeriodicJobs PollInterval defaults to DurablePeriodicJobsPollIntervalDefault",
+			configFunc: func(config *Config) { config.DurablePeriodicJobs.PollInterval = 0 },
+			validateResult: func(t *testing.T, client *Client[pgx.Tx]) { //nolint:thelper
+				require.Equal(t, DurablePeriodicJobsPollIntervalDefault, client.config.DurablePeriodicJobs.PollInterval)
+			},
+		},
+		{
+			name:       "DurablePeriodicJobs PollInterval permits DurablePeriodicJobsPollIntervalMin",
+			configFunc: func(config *Config) { config.DurablePeriodicJobs.PollInterval = DurablePeriodicJobsPollIntervalMin },
+			validateResult: func(t *testing.T, client *Client[pgx.Tx]) { //nolint:thelper
+				require.Equal(t, DurablePeriodicJobsPollIntervalMin, client.config.DurablePeriodicJobs.PollInterval)
+			},
+		},
+		{
 			name:       "FetchCooldown cannot be less than FetchCooldownMin",
 			configFunc: func(config *Config) { config.FetchCooldown = time.Millisecond - 1 },
 			wantErr:    errors.New("FetchCooldown must be at least 1ms"),

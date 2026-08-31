@@ -46,8 +46,10 @@ const (
 	FetchCooldownDefault = 100 * time.Millisecond
 	FetchCooldownMin     = 1 * time.Millisecond
 
-	FetchPollIntervalDefault = 1 * time.Second
-	FetchPollIntervalMin     = 1 * time.Millisecond
+	FetchPollIntervalDefault               = 1 * time.Second
+	FetchPollIntervalMin                   = 1 * time.Millisecond
+	DurablePeriodicJobsPollIntervalDefault = 1 * time.Second
+	DurablePeriodicJobsPollIntervalMin     = 500 * time.Millisecond
 
 	JobStuckThresholdDefault = 10 * time.Second
 	JobTimeoutDefault        = 1 * time.Minute
@@ -135,6 +137,11 @@ type Config struct {
 	//
 	// Defaults to 7 days.
 	DiscardedJobRetentionPeriod time.Duration
+
+	// DurablePeriodicJobs configures PostgreSQL-backed periodic jobs. When
+	// enabled, schedules may be created from any client connected to the same
+	// database, and the cluster leader enqueues due occurrences.
+	DurablePeriodicJobs DurablePeriodicJobsConfig
 
 	// ErrorHandler can be configured to be invoked in case of an error or panic
 	// occurring in a job. This is often useful for logging and exception
@@ -513,37 +520,42 @@ func (c *Config) WithDefaults() *Config {
 		CancelledJobRetentionPeriod: cmp.Or(c.CancelledJobRetentionPeriod, riversharedmaintenance.CancelledJobRetentionPeriodDefault),
 		CompletedJobRetentionPeriod: cmp.Or(c.CompletedJobRetentionPeriod, riversharedmaintenance.CompletedJobRetentionPeriodDefault),
 		DiscardedJobRetentionPeriod: cmp.Or(c.DiscardedJobRetentionPeriod, riversharedmaintenance.DiscardedJobRetentionPeriodDefault),
-		ErrorHandler:                c.ErrorHandler,
-		FetchCooldown:               cmp.Or(c.FetchCooldown, FetchCooldownDefault),
-		FetchPollInterval:           cmp.Or(c.FetchPollInterval, FetchPollIntervalDefault),
-		ID:                          valutil.ValOrDefaultFunc(c.ID, func() string { return defaultClientID(time.Now().UTC()) }),
-		Hooks:                       c.Hooks,
-		JobInsertMiddleware:         c.JobInsertMiddleware,
-		JobStuckHandler:             c.JobStuckHandler,
-		JobStuckThreshold:           cmp.Or(c.JobStuckThreshold, JobStuckThresholdDefault),
-		JobTimeout:                  cmp.Or(c.JobTimeout, JobTimeoutDefault),
-		Logger:                      logger,
-		MaxAttempts:                 cmp.Or(c.MaxAttempts, MaxAttemptsDefault),
-		Middleware:                  c.Middleware,
-		PeriodicJobs:                c.PeriodicJobs,
-		Plugins:                     c.Plugins,
-		PollOnly:                    c.PollOnly,
-		Queues:                      c.Queues,
-		ReindexerIndexNames:         reindexerIndexNames,
-		ReindexerSchedule:           c.ReindexerSchedule,
-		ReindexerTimeout:            cmp.Or(c.ReindexerTimeout, maintenance.ReindexerTimeoutDefault),
-		RescueStuckJobsAfter:        cmp.Or(c.RescueStuckJobsAfter, rescueAfter),
-		RetryPolicy:                 retryPolicy,
-		Schema:                      c.Schema,
-		SoftStopTimeout:             c.SoftStopTimeout,
-		SkipJobKindValidation:       c.SkipJobKindValidation,
-		SkipUnknownJobCheck:         c.SkipUnknownJobCheck,
-		Test:                        c.Test,
-		TestOnly:                    c.TestOnly,
-		WorkerMiddleware:            c.WorkerMiddleware,
-		Workers:                     c.Workers,
-		queuePollInterval:           c.queuePollInterval,
-		schedulerInterval:           cmp.Or(c.schedulerInterval, maintenance.JobSchedulerIntervalDefault),
+		DurablePeriodicJobs: DurablePeriodicJobsConfig{
+			Enabled:      c.DurablePeriodicJobs.Enabled,
+			PollInterval: cmp.Or(c.DurablePeriodicJobs.PollInterval, DurablePeriodicJobsPollIntervalDefault),
+			PollOnly:     c.DurablePeriodicJobs.PollOnly,
+		},
+		ErrorHandler:          c.ErrorHandler,
+		FetchCooldown:         cmp.Or(c.FetchCooldown, FetchCooldownDefault),
+		FetchPollInterval:     cmp.Or(c.FetchPollInterval, FetchPollIntervalDefault),
+		ID:                    valutil.ValOrDefaultFunc(c.ID, func() string { return defaultClientID(time.Now().UTC()) }),
+		Hooks:                 c.Hooks,
+		JobInsertMiddleware:   c.JobInsertMiddleware,
+		JobStuckHandler:       c.JobStuckHandler,
+		JobStuckThreshold:     cmp.Or(c.JobStuckThreshold, JobStuckThresholdDefault),
+		JobTimeout:            cmp.Or(c.JobTimeout, JobTimeoutDefault),
+		Logger:                logger,
+		MaxAttempts:           cmp.Or(c.MaxAttempts, MaxAttemptsDefault),
+		Middleware:            c.Middleware,
+		PeriodicJobs:          c.PeriodicJobs,
+		Plugins:               c.Plugins,
+		PollOnly:              c.PollOnly,
+		Queues:                c.Queues,
+		ReindexerIndexNames:   reindexerIndexNames,
+		ReindexerSchedule:     c.ReindexerSchedule,
+		ReindexerTimeout:      cmp.Or(c.ReindexerTimeout, maintenance.ReindexerTimeoutDefault),
+		RescueStuckJobsAfter:  cmp.Or(c.RescueStuckJobsAfter, rescueAfter),
+		RetryPolicy:           retryPolicy,
+		Schema:                c.Schema,
+		SoftStopTimeout:       c.SoftStopTimeout,
+		SkipJobKindValidation: c.SkipJobKindValidation,
+		SkipUnknownJobCheck:   c.SkipUnknownJobCheck,
+		Test:                  c.Test,
+		TestOnly:              c.TestOnly,
+		WorkerMiddleware:      c.WorkerMiddleware,
+		Workers:               c.Workers,
+		queuePollInterval:     c.queuePollInterval,
+		schedulerInterval:     cmp.Or(c.schedulerInterval, maintenance.JobSchedulerIntervalDefault),
 	}
 }
 
@@ -556,6 +568,9 @@ func (c *Config) validate() error {
 	}
 	if c.DiscardedJobRetentionPeriod < -1 {
 		return errors.New("DiscardedJobRetentionPeriod cannot be less than zero, except for -1 (infinite)")
+	}
+	if c.DurablePeriodicJobs.PollInterval < DurablePeriodicJobsPollIntervalMin {
+		return fmt.Errorf("DurablePeriodicJobs.PollInterval must be at least %s", DurablePeriodicJobsPollIntervalMin)
 	}
 	if c.FetchCooldown < FetchCooldownMin {
 		return fmt.Errorf("FetchCooldown must be at least %s", FetchCooldownMin)
@@ -629,6 +644,22 @@ func (c *Config) validate() error {
 	}
 
 	return nil
+}
+
+// DurablePeriodicJobsConfig configures durable, cluster-wide periodic jobs on
+// PostgreSQL. SQLite is not supported.
+type DurablePeriodicJobsConfig struct {
+	// Enabled enables the durable periodic-job API and leader scheduler.
+	Enabled bool
+
+	// PollInterval is the fallback interval for checking whether schedules are
+	// due. Notifications normally wake the scheduler immediately.
+	//
+	// Defaults to one second. The minimum is 500 milliseconds.
+	PollInterval time.Duration
+
+	// PollOnly disables LISTEN/NOTIFY wakeups for durable periodic jobs.
+	PollOnly bool
 }
 
 // Indicates whether with the given configuration, this client will be expected
@@ -734,16 +765,20 @@ type Client[TTx any] struct {
 
 // Test-only signals.
 type clientTestSignals struct {
-	jobCleaner            *maintenance.JobCleanerTestSignals
-	jobRescuer            *maintenance.JobRescuerTestSignals
-	jobScheduler          *maintenance.JobSchedulerTestSignals
-	periodicJobEnqueuer   *maintenance.PeriodicJobEnqueuerTestSignals
-	queueCleaner          *maintenance.QueueCleanerTestSignals
-	queueMaintainerLeader *maintenance.QueueMaintainerLeaderTestSignals
-	reindexer             *maintenance.ReindexerTestSignals
+	durablePeriodicJobEnqueuer *maintenance.DurablePeriodicJobEnqueuerTestSignals
+	jobCleaner                 *maintenance.JobCleanerTestSignals
+	jobRescuer                 *maintenance.JobRescuerTestSignals
+	jobScheduler               *maintenance.JobSchedulerTestSignals
+	periodicJobEnqueuer        *maintenance.PeriodicJobEnqueuerTestSignals
+	queueCleaner               *maintenance.QueueCleanerTestSignals
+	queueMaintainerLeader      *maintenance.QueueMaintainerLeaderTestSignals
+	reindexer                  *maintenance.ReindexerTestSignals
 }
 
 func (ts *clientTestSignals) Init(tb testutil.TestingTB) {
+	if ts.durablePeriodicJobEnqueuer != nil {
+		ts.durablePeriodicJobEnqueuer.Init(tb)
+	}
 	if ts.jobCleaner != nil {
 		ts.jobCleaner.Init(tb)
 	}
@@ -772,6 +807,14 @@ var (
 	// rows. For example, attempting to cancel a job that doesn't exist will
 	// return this error.
 	ErrNotFound = rivertype.ErrNotFound
+
+	// ErrDurablePeriodicJobsDisabled is returned when a durable periodic-job
+	// method is called without enabling Config.DurablePeriodicJobs.
+	ErrDurablePeriodicJobsDisabled = errors.New("durable periodic jobs are disabled")
+
+	// ErrDurablePeriodicJobsUnsupported is returned when durable periodic jobs
+	// are enabled with a database driver that doesn't support them.
+	ErrDurablePeriodicJobsUnsupported = errors.New("durable periodic jobs are not supported by this database driver")
 
 	errMissingConfig                 = errors.New("missing config")
 	errMissingDatabasePoolWithQueues = errors.New("must have a non-nil database pool to execute jobs (either use a driver with database pool or don't configure Queues)")
@@ -817,6 +860,9 @@ func NewClient[TTx any](driver riverdriver.Driver[TTx], config *Config) (*Client
 
 	if err := config.validate(); err != nil {
 		return nil, err
+	}
+	if config.DurablePeriodicJobs.Enabled && driver.DatabaseName() != riverdriver.DatabaseNamePostgres {
+		return nil, fmt.Errorf("%w: %s", ErrDurablePeriodicJobsUnsupported, driver.DatabaseName())
 	}
 
 	archetype := baseservice.NewArchetype(config.Logger)
@@ -944,6 +990,22 @@ func NewClient[TTx any](driver riverdriver.Driver[TTx], config *Config) (*Client
 		//
 
 		maintenanceServices := []startstop.Service{}
+
+		if config.DurablePeriodicJobs.Enabled {
+			durablePeriodicJobNotifier := client.notifier
+			if config.DurablePeriodicJobs.PollOnly {
+				durablePeriodicJobNotifier = nil
+			}
+			durablePeriodicJobEnqueuer := maintenance.NewDurablePeriodicJobEnqueuer(archetype, &maintenance.DurablePeriodicJobEnqueuerConfig{
+				Insert:            client.insertMany,
+				JobArgsDecodeFunc: client.jobArgsDecode,
+				Notifier:          durablePeriodicJobNotifier,
+				PollInterval:      config.DurablePeriodicJobs.PollInterval,
+				Schema:            config.Schema,
+			}, driver.GetExecutor())
+			maintenanceServices = append(maintenanceServices, durablePeriodicJobEnqueuer)
+			client.testSignals.durablePeriodicJobEnqueuer = &durablePeriodicJobEnqueuer.TestSignals
+		}
 
 		{
 			jobCleaner := maintenance.NewJobCleaner(archetype, &maintenance.JobCleanerConfig{
@@ -1730,19 +1792,13 @@ func insertParamsFromConfigArgsAndOptions(archetype *baseservice.Archetype, conf
 	}
 	if tags == nil {
 		tags = []string{}
-	} else {
-		for _, tag := range tags {
-			if len(tag) > 255 {
-				return nil, errors.New("tags should be a maximum of 255 characters long")
-			}
-			if !tagRE.MatchString(tag) {
-				return nil, errors.New("tags should match regex " + tagRE.String())
-			}
-		}
+	}
+	if err := validateTags(tags); err != nil {
+		return nil, err
 	}
 
-	if priority < 1 || priority > 4 {
-		return nil, errors.New("priority must be between 1 and 4")
+	if err := validatePriority(priority); err != nil {
+		return nil, err
 	}
 
 	var uniqueOpts UniqueOpts
@@ -2028,6 +2084,23 @@ func (c *Client[TTx]) insertManyShared(
 	}
 
 	return doInner(ctx)
+}
+
+func (c *Client[TTx]) jobArgsDecode(kind string, encodedArgs []byte) (rivertype.JobArgs, bool, error) {
+	if c.config.Workers == nil {
+		return nil, false, nil
+	}
+
+	workerInfo, ok := c.config.Workers.workersMap[kind]
+	if !ok {
+		return nil, false, nil
+	}
+
+	args, err := workerInfo.jobArgsDecodeFunc(encodedArgs)
+	if err != nil {
+		return nil, false, fmt.Errorf("decode args for job kind %q: %w", kind, err)
+	}
+	return args, true, nil
 }
 
 // Validates input parameters for a batch insert operation and generates a set
@@ -2340,6 +2413,13 @@ func (c *Client[TTx]) producerRemove(ctx context.Context, queueName string) erro
 
 var nameRegex = regexp.MustCompile(`^(?:[a-z0-9])+(?:[_|\-]?[a-z0-9]+)*$`)
 
+func validatePriority(priority int) error {
+	if priority < 1 || priority > 4 {
+		return errors.New("priority must be between 1 and 4")
+	}
+	return nil
+}
+
 func validateQueueName(queueName string) error {
 	if queueName == "" {
 		return errors.New("queue name cannot be empty")
@@ -2349,6 +2429,18 @@ func validateQueueName(queueName string) error {
 	}
 	if !nameRegex.MatchString(queueName) {
 		return fmt.Errorf("queue name is invalid, expected letters and numbers separated by underscores or hyphens: %q", queueName)
+	}
+	return nil
+}
+
+func validateTags(tags []string) error {
+	for _, tag := range tags {
+		if len(tag) > 255 {
+			return errors.New("tags should be a maximum of 255 characters long")
+		}
+		if !tagRE.MatchString(tag) {
+			return errors.New("tags should match regex " + tagRE.String())
+		}
 	}
 	return nil
 }

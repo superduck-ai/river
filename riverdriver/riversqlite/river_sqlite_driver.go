@@ -103,6 +103,13 @@ func (d *Driver) GetMigrationFS(line string) fs.FS {
 func (d *Driver) GetMigrationLines() []string { return []string{riverdriver.MigrationLineMain} }
 func (d *Driver) GetMigrationTruncateTables(line string, version int) []string {
 	if line == riverdriver.MigrationLineMain {
+		maxVersion := migrationMaxVersion(migrationFS, line)
+		if version == 0 {
+			version = maxVersion
+		}
+		if version > maxVersion {
+			panic(fmt.Sprintf("unrecognized SQLite migration version: %d", version))
+		}
 		return riverdriver.MigrationLineMainTruncateTables(version)
 	}
 	panic("migration line does not exist: " + line)
@@ -1190,6 +1197,30 @@ func (e *Executor) PGAdvisoryXactLock(ctx context.Context, key int64) (*struct{}
 	return nil, riverdriver.ErrNotImplemented
 }
 
+func (e *Executor) PeriodicJobCommitDue(_ context.Context, _ *riverdriver.PeriodicJobCommitDueParams) (*riverdriver.PeriodicJobCommitDueResult, error) {
+	return nil, riverdriver.ErrNotImplemented
+}
+
+func (e *Executor) PeriodicJobDelete(_ context.Context, _ *riverdriver.PeriodicJobDeleteParams) (*rivertype.DurablePeriodicJob, error) {
+	return nil, riverdriver.ErrNotImplemented
+}
+
+func (e *Executor) PeriodicJobGetByID(_ context.Context, _ *riverdriver.PeriodicJobGetByIDParams) (*rivertype.DurablePeriodicJob, error) {
+	return nil, riverdriver.ErrNotImplemented
+}
+
+func (e *Executor) PeriodicJobGetDue(_ context.Context, _ *riverdriver.PeriodicJobGetDueParams) ([]*rivertype.DurablePeriodicJob, error) {
+	return nil, riverdriver.ErrNotImplemented
+}
+
+func (e *Executor) PeriodicJobList(_ context.Context, _ *riverdriver.PeriodicJobListParams) ([]*rivertype.DurablePeriodicJob, error) {
+	return nil, riverdriver.ErrNotImplemented
+}
+
+func (e *Executor) PeriodicJobUpsert(_ context.Context, _ *riverdriver.PeriodicJobUpsertParams) (*rivertype.DurablePeriodicJob, error) {
+	return nil, riverdriver.ErrNotImplemented
+}
+
 func (e *Executor) QueueCreateOrSetUpdatedAt(ctx context.Context, params *riverdriver.QueueCreateOrSetUpdatedAtParams) (*rivertype.Queue, error) {
 	queue, err := dbsqlc.New().QueueCreateOrSetUpdatedAt(schemaTemplateParam(ctx, params.Schema), e.dbtx, &dbsqlc.QueueCreateOrSetUpdatedAtParams{
 		Metadata:  sliceutil.FirstNonEmpty(params.Metadata, []byte("{}")),
@@ -1674,6 +1705,30 @@ func migrationFromInternal(internal *dbsqlc.RiverMigration) *riverdriver.Migrati
 		Line:      internal.Line,
 		Version:   int(internal.Version),
 	}
+}
+
+func migrationMaxVersion(migrations fs.FS, line string) int {
+	migrationPaths, err := fs.Glob(migrations, path.Join("migration", line, "*.up.sql"))
+	if err != nil {
+		panic(fmt.Sprintf("glob SQLite migrations: %v", err))
+	}
+	if len(migrationPaths) == 0 {
+		panic("no SQLite migrations found for line: " + line)
+	}
+
+	maxVersion := 0
+	for _, migrationPath := range migrationPaths {
+		versionStr, _, ok := strings.Cut(path.Base(migrationPath), "_")
+		if !ok {
+			panic("invalid SQLite migration filename: " + migrationPath)
+		}
+		version, err := strconv.Atoi(versionStr)
+		if err != nil {
+			panic(fmt.Sprintf("parse SQLite migration version from %q: %v", migrationPath, err))
+		}
+		maxVersion = max(maxVersion, version)
+	}
+	return maxVersion
 }
 
 func schemaTemplateParam(ctx context.Context, schema string) context.Context {

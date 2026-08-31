@@ -101,6 +101,22 @@ type RiverNotification struct {
 	Topic     string
 }
 
+type RiverPeriodicJob struct {
+	ID             string
+	Args           []byte
+	CreatedAt      time.Time
+	CronExpression pgtype.Text
+	CronTimezone   string
+	Kind           string
+	MaxAttempts    int16
+	NextRunAt      time.Time
+	PausedAt       *time.Time
+	Priority       int16
+	Queue          string
+	Tags           []string
+	UpdatedAt      time.Time
+}
+
 type RiverQueue struct {
 	Name      string
 	CreatedAt time.Time

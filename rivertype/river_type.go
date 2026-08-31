@@ -584,11 +584,39 @@ type DurablePeriodicJob struct {
 	// ID is a unique identifier for the durable periodic job.
 	ID string
 
+	// Args is the encoded JSON payload used when inserting each job.
+	Args []byte
+
 	// CreatedAt is when the database record was created.
 	CreatedAt time.Time
 
+	// CronExpression is the cron schedule for a recurring job. A nil value
+	// identifies a one-shot job whose durable record is deleted after enqueue.
+	CronExpression *string
+
+	// CronTimezone is the IANA timezone in which CronExpression is evaluated.
+	CronTimezone string
+
+	// Kind is the job kind inserted for each occurrence.
+	Kind string
+
+	// MaxAttempts is the maximum number of attempts for inserted jobs.
+	MaxAttempts int
+
 	// NextRunAt is when the periodic job is next scheduled to run.
 	NextRunAt time.Time
+
+	// PausedAt is when the periodic job was paused, or nil if it is active.
+	PausedAt *time.Time
+
+	// Priority is the priority assigned to inserted jobs.
+	Priority int
+
+	// Queue is the queue assigned to inserted jobs.
+	Queue string
+
+	// Tags are copied to inserted jobs.
+	Tags []string
 
 	// UpdatedAt is when the database record was last updated.
 	UpdatedAt time.Time

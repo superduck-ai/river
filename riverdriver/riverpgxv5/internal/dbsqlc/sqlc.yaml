@@ -8,6 +8,7 @@ sql:
       - river_leader.sql
       - river_migration.sql
       - river_notification.sql
+      - river_periodic_job.sql
       - river_queue.sql
       - schema.sql
     schema:
@@ -16,6 +17,7 @@ sql:
       - river_leader.sql
       - river_migration.sql
       - river_notification.sql
+      - river_periodic_job.sql
       - river_queue.sql
       - schema.sql
     gen:

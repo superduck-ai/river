@@ -1,5 +1,7 @@
 .DEFAULT_GOAL := help
 
+SQLC_VERSION := v1.31.0
+
 .PHONY: db/reset
 db/reset: ## Drop, create, and migrate dev and test databases
 db/reset: db/reset/dev
@@ -26,6 +28,7 @@ generate/migrations: ## Sync changes of pgxv5 migrations to database/sql
 
 .PHONY: generate/sqlc
 generate/sqlc: ## Generate sqlc
+generate/sqlc: verify/sqlc-version
 	cd riverdriver/riverdatabasesql/internal/dbsqlc && sqlc generate
 	cd riverdriver/riverpgxv5/internal/dbsqlc && sqlc generate
 	cd riverdriver/riversqlite/internal/dbsqlc && sqlc generate
@@ -100,6 +103,15 @@ verify/migrations: ## Verify synced migrations
 
 .PHONY: verify/sqlc
 verify/sqlc: ## Verify generated sqlc
+verify/sqlc: verify/sqlc-version
 	cd riverdriver/riverdatabasesql/internal/dbsqlc && sqlc diff
 	cd riverdriver/riverpgxv5/internal/dbsqlc && sqlc diff
 	cd riverdriver/riversqlite/internal/dbsqlc && sqlc diff
+
+.PHONY: verify/sqlc-version
+verify/sqlc-version: ## Verify the pinned sqlc version
+	@actual_version="$$(sqlc version)"; \
+	if [ "$$actual_version" != "$(SQLC_VERSION)" ]; then \
+		echo "sqlc $(SQLC_VERSION) is required (found $$actual_version)"; \
+		exit 1; \
+	fi

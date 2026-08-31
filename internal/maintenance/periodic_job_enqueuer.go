@@ -334,7 +334,12 @@ func (s *PeriodicJobEnqueuer) Start(ctx context.Context) error {
 		for _, hook := range s.Config.PluginLookupGlobal.ByKind(pluginlookup.PluginKindHookPeriodicJobsStart) {
 			if err := hook.(rivertype.HookPeriodicJobsStart).Start(ctx, &rivertype.HookPeriodicJobsStartParams{ //nolint:forcetypeassert
 				DurableJobs: sliceutil.Map(initialPeriodicJobs, func(job *riverpilot.PeriodicJob) *rivertype.DurablePeriodicJob {
-					return (*rivertype.DurablePeriodicJob)(job)
+					return &rivertype.DurablePeriodicJob{
+						CreatedAt: job.CreatedAt,
+						ID:        job.ID,
+						NextRunAt: job.NextRunAt,
+						UpdatedAt: job.UpdatedAt,
+					}
 				}),
 			}); err != nil {
 				return err

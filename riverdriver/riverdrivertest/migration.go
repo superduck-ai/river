@@ -71,8 +71,17 @@ func exerciseMigration[TTx any](ctx context.Context, t *testing.T,
 				driver.GetMigrationTruncateTables(riverdriver.MigrationLineMain, 5))
 			require.Equal(t, []string{"river_job", "river_leader", "river_queue", "river_client", "river_client_queue"},
 				driver.GetMigrationTruncateTables(riverdriver.MigrationLineMain, 6))
-			require.Equal(t, expectedLatestTables,
+			require.Equal(t, []string{"river_job", "river_leader", "river_queue", "river_notification"},
 				driver.GetMigrationTruncateTables(riverdriver.MigrationLineMain, 7))
+			if driver.DatabaseName() == riverdriver.DatabaseNamePostgres {
+				expectedLatestTables = append(expectedLatestTables, "river_periodic_job")
+				require.Equal(t, expectedLatestTables,
+					driver.GetMigrationTruncateTables(riverdriver.MigrationLineMain, 8))
+			} else {
+				require.Panics(t, func() {
+					driver.GetMigrationTruncateTables(riverdriver.MigrationLineMain, 8)
+				})
+			}
 			require.Equal(t, expectedLatestTables,
 				driver.GetMigrationTruncateTables(riverdriver.MigrationLineMain, 0))
 		})

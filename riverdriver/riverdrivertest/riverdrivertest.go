@@ -22,8 +22,10 @@ func Exercise[TTx any](ctx context.Context, t *testing.T,
 ) {
 	t.Helper()
 
+	var supportsPeriodicJobs bool
 	{
 		driver, _ := driverWithSchema(ctx, t, nil)
+		supportsPeriodicJobs = driver.DatabaseName() == riverdriver.DatabaseNamePostgres
 		if driver.SupportsListener() {
 			exerciseListener(ctx, t, driverWithSchema)
 		} else {
@@ -43,6 +45,11 @@ func Exercise[TTx any](ctx context.Context, t *testing.T,
 	exerciseJobUpdate(ctx, t, executorWithTx)
 	exerciseJobDelete(ctx, t, executorWithTx)
 	exerciseLeader(ctx, t, executorWithTx)
+	if supportsPeriodicJobs {
+		exercisePeriodicJob(ctx, t, executorWithTx)
+	} else {
+		t.Log("Driver does not support durable periodic jobs; skipping durable periodic-job tests")
+	}
 	exerciseQueue(ctx, t, executorWithTx)
 }
 

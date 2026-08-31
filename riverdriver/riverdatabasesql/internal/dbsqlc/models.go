@@ -5,6 +5,7 @@
 package dbsqlc
 
 import (
+	"database/sql"
 	"database/sql/driver"
 	"fmt"
 	"time"
@@ -97,6 +98,22 @@ type RiverNotification struct {
 	CreatedAt time.Time
 	Payload   string
 	Topic     string
+}
+
+type RiverPeriodicJob struct {
+	ID             string
+	Args           string
+	CreatedAt      time.Time
+	CronExpression sql.NullString
+	CronTimezone   string
+	Kind           string
+	MaxAttempts    int16
+	NextRunAt      time.Time
+	PausedAt       *time.Time
+	Priority       int16
+	Queue          string
+	Tags           []string
+	UpdatedAt      time.Time
 }
 
 type RiverQueue struct {

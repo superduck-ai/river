@@ -1,6 +1,7 @@
 package river
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -75,4 +76,23 @@ func TestUniqueOpts_validate(t *testing.T) {
 	}}).validate(), "UniqueOpts.ByState must contain all required states, missing: pending, running")
 
 	require.NoError(t, (&UniqueOpts{ByState: rivertype.JobStates()}).validate())
+}
+
+func TestValidatePriority(t *testing.T) {
+	t.Parallel()
+
+	require.NoError(t, validatePriority(1))
+	require.NoError(t, validatePriority(4))
+	require.EqualError(t, validatePriority(-1), "priority must be between 1 and 4")
+	require.EqualError(t, validatePriority(5), "priority must be between 1 and 4")
+}
+
+func TestValidateTags(t *testing.T) {
+	t.Parallel()
+
+	require.NoError(t, validateTags(nil))
+	require.NoError(t, validateTags([]string{}))
+	require.NoError(t, validateTags([]string{"tag1", "tag2"}))
+	require.EqualError(t, validateTags([]string{strings.Repeat("h", 256)}), "tags should be a maximum of 255 characters long")
+	require.EqualError(t, validateTags([]string{"tag,with,comma"}), "tags should match regex "+tagRE.String())
 }
